@@ -1,0 +1,345 @@
+import { isDeepStrictEqual } from 'node:util';
+import { estimateTokens, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry } from '@earendil-works/pi-coding-agent';
+import { CompactionError } from './prepare.ts';
+import { fileSection, type Begin } from './pipeline.ts';
+import { failureType, Progress } from './attempt.ts';
+import { planLedger, verifyLedger } from './ledger.ts';
+import { notesHint } from './notes.ts';
+import { appendixTitle, inheritedQuotes, recognized, type Anchor, type Checkpoint } from './anchors.ts';
+import { toolNames, type Integration, type Evidence } from './integration.ts';
+import { estimate, verify, type Source } from './review.ts';
+import { editsOn, missingResult, searchableToolText, sensitive, shellOutput, shellStatus, visibleText } from './source.ts';
+import { digest, tags, workItems } from './work.ts';
+
+type Message = SessionBeforeCompactEvent['preparation']['messagesToSummarize'][number];
+function checkpoint(details: unknown) {
+  const record = details as { anchored?: Checkpoint; checkpoint?: Checkpoint } | undefined;
+  return record?.anchored ?? record?.checkpoint;
+}
+const hash = (data: unknown) => digest(JSON.stringify(data));
+function requireSafe(ok: unknown, reason: string): asserts ok {
+  if (!ok) throw new CompactionError(reason);
+}
+
+// Serialize the pre-excerpt projection. Do not serialize raw SessionEntries:
+// they contain omitted originals, hidden reasoning and provider metadata.
+function inventory(rows: { sourceEntry: SessionEntry; messages: Message[] }[], human: Set<string>, legacy?: boolean) {
+  const records: Source[] = [];
+  // Match within this effective projection only. prepareInput separately
+  // rejects in-flight/cross-cut pairs; never treat a lost receipt as success.
+  const pending = new Map<string, { source: Source; name: string }>();
+  let group = '';
+  for (const { sourceEntry: { id }, messages } of rows) for (const m of messages) {
+    if (m.role === 'system' || ('excludeFromContext' in m && m.excludeFromContext)) continue;
+    if (m.role !== 'toolResult') group = id;
+    let body: string;
+    if (m.role === 'compactionSummary' || m.role === 'branchSummary') body = m.summary;
+    else if (m.role === 'bashExecution') body = sensitive(m.output) ? '[shell output withheld; verify outcome]' : shellOutput(m);
+    else {
+      body = visibleText(m.content);
+      if (Array.isArray(m.content) && m.content.some(c => c.type === 'image')) body += '\n[image not inspected; retain uncertainty]';
+      if (m.role === 'assistant') {
+        const interrupted = m.stopReason === 'error' || m.stopReason === 'aborted';
+        const calls = m.content.filter(c => c.type === 'toolCall').map(c =>
+          interrupted ? [c.id, c.name, 'interrupted; verify dispatch'] : [c.id, c.name, c.arguments]);
+        body += `\n[${m.stopReason}; calls are not results] ` + JSON.stringify(calls);
+      }
+      if (m.role === 'toolResult') {
+        pending.delete(m.toolCallId);
+        const d = m.details as { exit_code?: number; exitCode?: number } | undefined;
+        body = `[${m.toolCallId} ${m.toolName} error=${m.isError} exit=${d?.exit_code ?? d?.exitCode ?? '?'}] ` + body;
+      }
+      if (m.role === 'custom') body = `[relay: ${m.customType}] ` + body;
+    }
+    const cues = tags(body);
+    if (m.role === 'toolResult' && m.isError) cues.push('tool-error');
+    records.push({ id, role: m.role, body, cues, group: group || id,
+      ...(m.role === 'assistant' ? { calls: m.content.some(c => c.type === 'toolCall'), spoken: visibleText(m.content),
+        ...(['aborted', 'error', 'length'].includes(m.stopReason) ? { interrupted: m.stopReason } : {}) } : {}),
+      ...(m.role === 'toolResult' ? { recoverable: searchableToolText(m.toolName, visibleText(m.content)), failed: m.isError } : {}),
+      ...(m.role === 'bashExecution' ? { shell: shellStatus(m), recoverable: !sensitive(m.output),
+        failed: !m.cancelled && m.exitCode !== undefined && m.exitCode !== 0 } : {}),
+      ...(m.role === 'user' ? { interactive: human.has(id) } : {}) });
+    if (m.role === 'assistant' && (m.stopReason === 'toolUse' || m.stopReason === 'length')) {
+      for (const c of m.content) if (c.type === 'toolCall') {
+        pending.set(c.id, { source: records.at(-1)!, name: c.name });
+      }
+    }
+  }
+  for (const { source, name } of pending.values()) {
+    source.unresolved = (source.unresolved ?? '') + missingResult(source.id, name, legacy);
+  }
+  return records;
+}
+
+// A heading can introduce a list of prohibitions. Keep the whole message
+// rather than just the sentence containing the cue.
+function constraintParts(body: string) {
+  return tags(body).some(k => ['boundary', 'correction', 'pending', 'job'].includes(k)) ? [body] : [];
+}
+
+function anchors(branch: SessionEntry[], previous: Anchor[], sources: Source[], verbatimPrior?: string) {
+  const edits = editsOn(branch);
+  const byId = new Map(branch.map(e => [e.id, e]));
+  const refs: Anchor[] = [];
+  const missing: Anchor[] = [];
+  const quotes: string[] = [];
+  function add(id: string, body: string, expected?: Anchor) {
+    const anchor = { id, edit: edits.get(id)?.id, hash: digest(body), length: body.length };
+    requireSafe(!expected || (expected.edit === anchor.edit && expected.hash === anchor.hash), 'previous constraint changed');
+    const parts = constraintParts(body);
+    if (!parts.length) return;
+    requireSafe(!sensitive(body), 'check sensitive user text manually');
+    refs.push(anchor);
+    // Extractive cuts already carry new requests verbatim. Retain a quote
+    // for older summarized constraints unless the entire original is inline.
+    if (verbatimPrior === undefined || (expected && !['source', '历史原文'].some(label =>
+      verbatimPrior.includes(`[user · ${id} · ${label}]\n${body}`)))) {
+      quotes.push(`${id}: ${JSON.stringify(parts)}`);
+    }
+  }
+  for (const a of previous) {
+    const e = byId.get(a.id);
+    const edit = edits.get(a.id);
+    if (!e && !edit) { missing.push(a); continue; }
+    requireSafe(e?.type === 'message' && e.message.role === 'user' && edit?.replacement !== null, 'previous constraint missing or omitted');
+    add(a.id, visibleText(edit?.replacement?.content ?? e.message.content), a);
+  }
+  for (const s of sources) if (s.role === 'user') add(s.id, s.body);
+  return { refs, quotes, missing };
+}
+
+function branchKey(ctx: ExtensionContext, branch: SessionEntry[]) {
+  // Publication identity includes the live tail. It is deliberately NOT the
+  // retry key: a new tool batch must not buy another full verification.
+  return hash([ctx.sessionManager.getSessionId(), branch.map(e => e.id)]);
+}
+
+function surface(pi: ExtensionAPI, ctx: ExtensionContext) {
+  const active = pi.getActiveTools();
+  const tools = pi.getAllTools().filter(t => active.includes(t.name)).map(t => [t.name, t.description, t.parameters]);
+  return { prompt: ctx.getSystemPrompt(), tools, active, model: ctx.model?.id, provider: ctx.model?.provider, thinking: ctx.thinkingLevel };
+}
+
+export function gate(pi: ExtensionAPI, integration: Integration = {}) {
+  const names = toolNames(integration.legacy);
+  let failed: { episode: string; prefix: string; parent: string; recoverable?: boolean } | undefined;
+  let progress: Progress | undefined;
+  let proposed: Checkpoint | undefined;
+  let generation = 0;
+  const rejected = new Set<string>();
+  const warn = (ctx: ExtensionContext, msg: string) => { if (ctx.hasUI) ctx.ui.notify(msg, 'warning'); };
+  function reset(ctx: ExtensionContext) {
+    generation++;
+    proposed = undefined;
+    failed = undefined;
+    progress = undefined;
+    const last = ctx.sessionManager.getBranch().findLast(e => e.type === 'compaction');
+    if (last?.type !== 'compaction') return;
+    const cp = checkpoint(last.details);
+    if (cp && (cp.session !== ctx.sessionManager.getSessionId() || cp.bodyHash !== digest(last.summary))) {
+      warn(ctx, 'Foreign or changed checkpoint. Confirm current scope and permissions independently.');
+    }
+  }
+  pi.on('session_start', (_, ctx) => reset(ctx));
+  pi.on('session_tree', (_, ctx) => reset(ctx));
+  pi.on('session_shutdown', () => { generation++; progress = undefined; proposed = undefined; });
+  pi.on('session_compact_failed', () => {
+    // An approved result that failed to append is not a publication receipt.
+    if (proposed) progress = undefined;
+    proposed = undefined;
+  });
+  pi.on('session_compact', (_, ctx) => {
+    // Pi can report the FIRST matching summary. Reconcile the latest real
+    // branch entry and effective retained projection, not the callback ID.
+    const expected = proposed;
+    proposed = undefined;
+    progress = undefined;
+    failed = undefined;
+    const sm = ctx.sessionManager;
+    const last = sm.getBranch().findLast(e => e.type === 'compaction');
+    const rows = sm.buildSessionProjection().entries;
+    const tail = inventory(rows.slice(1), new Set(), integration.legacy);
+    if (!expected || last?.type !== 'compaction' || !last.fromHook || rows[0]?.sourceEntry.id !== last.id ||
+        last.firstKeptEntryId !== expected.cut || expected.session !== sm.getSessionId() || last.parentId !== expected.parent ||
+        !isDeepStrictEqual(checkpoint(last.details), expected) || digest(last.summary) !== expected.bodyHash || hash(tail) !== expected.tailHash) {
+      warn(ctx, integration.legacy ? '实际压缩记录与校验结果不符，请核对分支和其他压缩处理器。' :
+        'Unexpected checkpoint. Check the branch and disable other compaction providers.');
+      if (last) rejected.add(last.id);
+    }
+  });
+
+  const begin: Begin = async (event, ctx, trace) => {
+    const sm = ctx.sessionManager;
+    const branch = sm.getBranch();
+    const session = sm.getSessionId();
+    const parent = branch.at(-1)?.id;
+    const key = branchKey(ctx, branch);
+    const priorGeneration = generation;
+    const p = event.preparation;
+    const cut = p.firstKeptEntryId;
+    const window = ctx.model!.contextWindow;
+    const budget = window - p.settings.reserveTokens;
+    const runtime = surface(pi, ctx);
+    const queued = ctx.hasPendingMessages();
+    requireSafe(parent && budget > 0 && !queued && branch.length === event.branchEntries.length &&
+      branch.every((e, i) => e.id === event.branchEntries[i].id), 'branch or queue changed');
+    const projection = sm.buildSessionProjection();
+    const pos = projection.entries.findIndex(r => r.sourceEntry.id === cut);
+    requireSafe(pos > 0, 'invalid keep boundary');
+    const older = projection.entries.slice(0, pos);
+    const last = older[0]?.sourceEntry;
+    const prior = last?.type === 'compaction' ? checkpoint(last.details) : undefined;
+    const original = older.flatMap(r => r.sourceEntry.type === 'compaction' ? [] : r.messages.filter(m => m.role !== 'system'));
+    requireSafe(isDeepStrictEqual(original, [...p.messagesToSummarize, ...p.turnPrefixMessages]) &&
+      (last?.type === 'compaction' ? last.summary : undefined) === p.previousSummary, 'input does not match the active projection');
+    if (last?.type === 'compaction') {
+      requireSafe(!rejected.has(last.id), 'previous checkpoint mismatch');
+      const start = branch.findIndex(e => e.id === last.firstKeptEntryId);
+      requireSafe(start >= 0, 'invalid previous boundary');
+      const past = new Set(branch.slice(0, start).map(e => e.id));
+      requireSafe(!branch.slice(branch.findIndex(e => e.id === last.id) + 1).some(e => e.type === 'context_edit' && past.has(e.targetId)), 'a previously compacted source has been edited');
+      if (prior) requireSafe(prior.version === 1 && prior.bodyHash === digest(last.summary) && prior.cut === last.firstKeptEntryId,
+        'previous checkpoint is inconsistent');
+    }
+    // Only unwrap a complete, verified checkpoint from this session. Never
+    // guess from a heading in user text, a foreign fork or an old native cut.
+    if (last?.type === 'compaction' && last.fromHook && prior?.session === session &&
+        Number.isSafeInteger(prior.appendixLength) && prior.appendixLength > 0 && prior.appendixLength < last.summary.length &&
+        recognized(last.summary.slice(-prior.appendixLength))) {
+      trace.previous = last.summary.slice(0, -prior.appendixLength);
+    }
+    const human = new Set([...workItems(branch, session, true).values()].filter(x => x.interactive).map(x => x.id));
+    const sources = inventory(older, human, integration.legacy);
+    const tail = inventory(projection.entries.slice(pos), new Set(), integration.legacy);
+    const checks = integration.evidence?.begin();
+    const knowledge: Evidence = checks ? await checks.read(branch, session, event.signal) : { refs: [], pending: [] };
+    const hint = integration.evidence ? integration.evidence.index(knowledge) : await notesHint(branch);
+    if (checks) trace.knowledge = { ms: Math.round(checks.ms), timedOut: checks.timedOut,
+      topicPages: knowledge.topic?.pages.length ?? 0, verified: knowledge.refs.length, pending: knowledge.pending.length };
+    event.signal.throwIfAborted();
+    requireSafe(priorGeneration === generation && session === sm.getSessionId() && parent === sm.getLeafId() &&
+      !ctx.hasPendingMessages(), 'branch or queue changed during preparation');
+
+    // A moving keep boundary is routine during a long tool loop. Suppress
+    // repeats of either the same prefix or the same failed user turn. Release
+    // on reviewed manual retry, real corrections/edits, or a model change.
+    const priorCut = last?.type === 'compaction' ? last.id : null;
+    const users = [...sources, ...tail].filter(s => s.role === 'user');
+    const visibleEdits = [...editsOn(branch).values()].filter(edit => {
+      // Pi appends and then omits an unsuccessful attempt during overflow
+      // recovery. Its new bookkeeping ID must not reset the cost guard.
+      const target = sm.getEntry(edit.targetId);
+      return !(edit.replacement === null && target?.type === 'message' && target.message.role === 'assistant' &&
+        ['error', 'aborted', 'length'].includes(target.message.stopReason));
+    });
+    const policy = hash([session, priorCut, runtime.provider, runtime.model, runtime.thinking, p.settings,
+      visibleEdits.map(e => e.id), knowledge.pending, knowledge.refs.map(r => r.id),
+      users.filter(s => s.cues.includes('correction')).map(s => s.id)]);
+    const episode = hash([policy, users.at(-1)?.id]);
+    const prefix = hash([policy, cut, sources]);
+    const marker = branch.findLast(e => e.type === 'custom' && e.customType === failureType);
+    const saved = marker?.type === 'custom' ? marker.data as { episode?: string; prefix?: string; recoverable?: boolean } : undefined;
+    const local = failed && branch.some(e => e.id === failed?.parent) ? failed : undefined;
+    const blocked = local ?? saved;
+    // prepareInput merges our previous file trailer into the current one.
+    // Keep the original sources for identity and publication checks.
+    let history = sources;
+    if (trace.previous && last?.type === 'compaction' && sources[0]?.id === last.id) {
+      const files = last.details as { readFiles?: string[]; modifiedFiles?: string[] };
+      const trailer = fileSection('read-files', files.readFiles ?? []) + fileSection('modified-files', files.modifiedFiles ?? []);
+      const body = trailer && trace.previous.endsWith(trailer) ? trace.previous.slice(0, -trailer.length) : trace.previous;
+      history = [{ ...sources[0], body }, ...sources.slice(1)];
+    }
+    const tailTokens = projection.entries.slice(pos).flatMap(r => r.messages).reduce((n, m) => n + estimateTokens(m), 0);
+    const before = projection.messages.reduce((n, m) => n + estimateTokens(m), 0);
+    const ledger = planLedger(history, tail, knowledge, budget, before - tailTokens, integration.legacy);
+    const preserved = anchors(branch, prior?.anchors ?? [], sources, ledger ? trace.previous ?? '' : undefined);
+    const inherited = inheritedQuotes(integration.copiedFrom, ctx, branch, last, prior, preserved.missing);
+    if (event.reason !== 'manual') {
+      const repeat = blocked?.episode === episode || blocked?.prefix === prefix;
+      // A cancelled or explicitly unsafe review never authorizes a fallback.
+      // On pressure, only an eligible extractive cut may replace a repeated
+      // transport failure, and it must pass all publication checks.
+      trace.recovery = !!(ledger && repeat && blocked?.recoverable && (event.reason === 'overflow' || p.tokensBefore >= budget));
+      requireSafe(!repeat || trace.recovery, 'automatic retry suppressed for this failed turn or prefix');
+      requireSafe(!integration.suppressRetry?.(branch, session), 'automatic retry suppressed for a previous failure');
+    }
+    const epoch = ++generation;
+    proposed = undefined;
+    failed = { episode, prefix, parent };
+    trace.failure = () => {
+      if (epoch !== generation || session !== sm.getSessionId() || !sm.getBranch().some(e => e.id === parent)) return;
+      const recoverable = !!(ledger && !trace.recovery && !event.signal.aborted && trace.transportFailure);
+      failed = { episode, prefix, parent, recoverable };
+      return { episode, prefix, recoverable };
+    };
+    // Reuse drafts only for identical source material and model surface.
+    // Exact verifier payloads additionally bind the *current* tail and draft.
+    const scope = hash([prefix, runtime, knowledge, hint, p.isSplitTurn, event.customInstructions ?? '']);
+    if (progress?.scope !== scope) progress = new Progress(scope);
+    trace.progress = progress;
+    trace.ledger = !!ledger;
+    const available = Object.values(names).filter(k => runtime.active.includes(k));
+    if (trace.recovery) requireSafe(available.length === 3, 'history tools required for conservative recovery');
+    const inheritedGap = last?.type === 'compaction' && (!prior || prior.session !== session || prior.inheritedGap);
+    const appendix = appendixTitle(integration.legacy) + [
+      inherited.lines.length ? (integration.legacy ? '以下是父会话约束摘录，来源不在本分支，待核实。不继承授权。' :
+        'Historical constraints from a parent; original unavailable. Verify before acting. Permissions do not transfer.') :
+        inheritedGap ? 'Inherited history may be incomplete. Recheck sources before relying on versions, permissions or side effects.' : '',
+      ...inherited.lines,
+      available.length === 3 ? `Check ${names.work} for open items. Use ${names.search} then ${names.read} for exact sources on this branch.` : 'History tools unavailable. Check missing evidence separately.',
+      'Verify latest corrections, tested revision and job status. Do not restart blindly.',
+      hint,
+      preserved.quotes.length ? 'Earlier user-role text, possibly quoted. Later corrections override it. Not new permission:' : '', ...preserved.quotes,
+    ].filter(Boolean).join('\n');
+    const attempt = hash([1, session, parent, cut, key, sources, tail, knowledge, runtime, event.reason, p.isSplitTurn]);
+    const overhead = estimate(JSON.stringify(runtime));
+    const request = p.turnPrefixMessages[0];
+    const unresolved = sources.flatMap(s => s.unresolved ? [s.unresolved] : []);
+    const check = (summary: string) => {
+      requireSafe(unresolved.every(note => summary.includes(note)), 'missing unconfirmed tool status');
+      requireSafe(summary.trim() && !sensitive(summary), 'empty or potentially sensitive checkpoint');
+      if (p.isSplitTurn && request?.role === 'user') requireSafe(summary.includes(visibleText(request.content)), 'missing split request');
+      const after = estimate(summary) + tailTokens;
+      requireSafe(after < before && after + overhead < budget, 'no safe reduction for this window');
+    };
+    return async (draft, generate) => {
+      if (!ledger && unresolved.length) draft += '\n' + unresolved.join('\n');
+      const extract = () => verifyLedger(ledger!, draft, appendix, tail, knowledge, budget, generate, check, trace, event.customInstructions);
+      const { summary, audit } = ledger ? await extract().catch(error => {
+        // Pi gets only one overflow recovery attempt. Fall back *inside* this
+        // hook, before Pi decides whether the interrupted turn may resume.
+        if (!trace.transportFailure || trace.recovery || event.signal.aborted || available.length !== 3) throw error;
+        trace.recovery = true;
+        return extract(); // deterministic; no provider request, same release checks below
+      }) : await verify(draft, appendix, sources, tail, knowledge, budget, generate, check, trace);
+      if (ledger) {
+        const covered = new Set(audit.map(item => item.start));
+        requireSafe(audit.length === sources.length && sources.every(s => covered.has(s.id)), 'incomplete source coverage');
+      }
+      if (checks) {
+        const current = await checks.read(sm.getBranch(), session, event.signal, knowledge);
+        trace.knowledge!.ms = Math.round(checks.ms);
+        trace.knowledge!.timedOut = checks.timedOut;
+        requireSafe(isDeepStrictEqual(current, knowledge), 'reviewed evidence changed');
+      }
+      const latest = sm.buildSessionProjection().entries;
+      const boundary = latest.findIndex(r => r.sourceEntry.id === cut);
+      requireSafe(boundary === pos && hash(inventory(latest.slice(0, pos), human, integration.legacy)) === hash(sources) &&
+        hash(inventory(latest.slice(pos), new Set(), integration.legacy)) === hash(tail), 'source or tail changed');
+      event.signal.throwIfAborted();
+      requireSafe(epoch === generation && session === sm.getSessionId() && parent === sm.getLeafId() && !ctx.hasPendingMessages() &&
+        isDeepStrictEqual(runtime, surface(pi, ctx)) &&
+        key === branchKey(ctx, sm.getBranch()) && p.firstKeptEntryId === cut, 'session, model, tools or queue changed during review');
+      requireSafe(performance.now() - trace.started < 60_000, 'compaction exceeded time budget');
+      const cp = { version: 1 as const, session, parent, cut, attempt, inheritedGap, bodyHash: digest(summary), appendixLength: appendix.length,
+        anchors: preserved.refs, ...(inherited.ids.length ? { detached: inherited.ids } : {}), tailHash: hash(tail), audit,
+        pending: knowledge.pending, proofs: knowledge.refs.map(p => p.id), ...(knowledge.topic ? { topic: knowledge.topic } : {}),
+        diagnostics: trace.report(trace.recovery ? 'conservative' : 'verified') };
+      proposed = structuredClone(cp);
+      return { summary, details: integration.legacy ? { checkpoint: cp } : { anchored: cp } };
+    };
+  };
+  return begin;
+}
