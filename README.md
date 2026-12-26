@@ -6,21 +6,19 @@ Anchored replaces Pi's compaction step for people who spend many turns in one co
 
 Consider a build that was started before the context filled up. The user then revoked permission to deploy. The last log says `run-73 running`, and a second tool request has no recorded response. The next useful action is to **check the existing build**, not restart it or deploy. Anchored distinguishes a missing receipt from a failed operation and keeps corrections next to their sources.
 
-**A check you can run:** in [ten consecutive synthetic compactions](https://github.com/Layamon/pi-anchored-compaction/blob/v0.1.0/test/demo.mjs), the corrected request, running job and unknown outcome remained in view **10/10** times. A detail deliberately left out of the checkpoint was recovered from the first tool result **10/10** times. The superseded and omitted requests appeared **0/10** times. These are assertions against Pi with a scripted reviewer, not a benchmark against another extension.
+**A check you can run:** in [ten consecutive synthetic compactions](test/demo.mjs), the corrected request, running job and unknown outcome remained in view **10/10** times. A detail deliberately left out of the checkpoint was recovered from the first tool result **10/10** times. The superseded and omitted requests appeared **0/10** times. These are assertions against Pi with a scripted reviewer, not a benchmark against another extension.
 
 ## Install
 
-Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. **Disable any other compaction replacement first.** Choose one source, not both. For the [GitHub tag](https://github.com/Layamon/pi-anchored-compaction/tree/v0.1.0):
+Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. **Disable any other compaction replacement first.** Install the [pinned GitHub release](https://github.com/Layamon/pi-anchored-compaction/releases/tag/v0.1.0):
 
 ```sh
 pi install git:github.com/Layamon/pi-anchored-compaction@v0.1.0
 ```
 
-For the npm package, the equivalent pinned command is `pi install npm:pi-anchored-compaction@0.1.0`. If the version is not yet available in your registry, use the GitHub tag above.
-
 Restart Pi or run `/reload` in an idle session. Use `/compact` as usual; automatic compaction follows the same hook. Select a model directly in Pi that can follow JSON instructions. Virtual model routing is not supported. Allow all three recovery tools if you want transport-error recovery. No separate model key, note directory or database is required.
 
-To uninstall, replace `pi install` with `pi remove` in the command you used. For a one-off trial **instead of installing**, run `pi -e "$PWD"` from a checkout. Pi loads the TypeScript directly, without a build step.
+To uninstall, run `pi remove git:github.com/Layamon/pi-anchored-compaction@v0.1.0`. For a one-off trial **instead of installing**, run `pi -e "$PWD"` from a checkout. Pi loads the TypeScript directly, without a build step. This package is distributed through GitHub, not npm.
 
 ## How it compares
 
@@ -81,8 +79,6 @@ Use a trusted local directory. The index limit is 64 KiB; each row accepts up to
 
 ## Reproduce the checks
 
-Use a [source checkout](https://github.com/Layamon/pi-anchored-compaction/tree/v0.1.0) for these commands. The npm package contains the runtime, README and license, not the test fixtures.
-
 ```sh
 npm ci --ignore-scripts
 npm run check
@@ -92,10 +88,6 @@ npm run demo
 
 The tests use the Pi SDK, temporary sessions and scripted provider responses. They do not require a model subscription or send prompts. `npm run demo` makes ten consecutive checkpoints, each with a synthetic long tool result. In every round it checks that the correction, running job and missing receipt remain visible, the obsolete request stays absent, and a detail absent from the checkpoint can be recovered from the first result. The script fails if any assertion fails. This checks the mechanics, not a real model's judgment.
 
-## Feedback
-
-What did Pi need after compaction that the checkpoint left out? [Open an issue](https://github.com/Layamon/pi-anchored-compaction/issues/new) with the Pi version, the next action you expected and a small **synthetic** example. Please don't share private transcripts or logs. If Anchored helps you keep a long task on track, a [GitHub star](https://github.com/Layamon/pi-anchored-compaction) helps others find it.
-
 ## License
 
-[MIT](https://github.com/Layamon/pi-anchored-compaction/blob/v0.1.0/LICENSE)
+[MIT](LICENSE)
