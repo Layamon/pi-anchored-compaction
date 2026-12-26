@@ -4,6 +4,13 @@
   "description": "Pi checkpoints that keep corrections, flag uncertain tool outcomes and link back to branch-local evidence.",
   "type": "module",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Layamon/pi-anchored-compaction.git"
+  },
+  "homepage": "https://github.com/Layamon/pi-anchored-compaction#readme",
+  "bugs": "https://github.com/Layamon/pi-anchored-compaction/issues",
   "keywords": [
     "pi-package",
     "compaction",
