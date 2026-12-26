@@ -10,13 +10,13 @@ Consider a build that was started before the context filled up. The user then re
 
 ## Install
 
-Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. **Disable any other compaction replacement first.** Choose one source, not both. For the [GitHub tag](https://github.com/Layamon/pi-anchored-compaction/tree/v0.1.0):
+Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. **Disable any other compaction replacement first.** Install the [npm package](https://www.npmjs.com/package/pi-anchored-compaction/v/0.1.0):
 
 ```sh
-pi install git:github.com/Layamon/pi-anchored-compaction@v0.1.0
+pi install npm:pi-anchored-compaction@0.1.0
 ```
 
-For the npm package, the equivalent pinned command is `pi install npm:pi-anchored-compaction@0.1.0`. If the version is not yet available in your registry, use the GitHub tag above.
+Prefer Git? Use `pi install git:github.com/Layamon/pi-anchored-compaction@v0.1.0` **instead**. The [GitHub tag](https://github.com/Layamon/pi-anchored-compaction/tree/v0.1.0) and npm package contain the same extension code. Install only one.
 
 Restart Pi or run `/reload` in an idle session. Use `/compact` as usual; automatic compaction follows the same hook. Select a model directly in Pi that can follow JSON instructions. Virtual model routing is not supported. Allow all three recovery tools if you want transport-error recovery. No separate model key, note directory or database is required.
 
