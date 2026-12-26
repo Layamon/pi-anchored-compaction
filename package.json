@@ -3,7 +3,10 @@
   "version": "0.1.0",
   "description": "Pi checkpoints that keep corrections, flag uncertain tool outcomes and link back to branch-local evidence.",
   "type": "module",
-  "private": true,
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -13,6 +16,8 @@
   "bugs": "https://github.com/Layamon/pi-anchored-compaction/issues",
   "keywords": [
     "pi-package",
+    "pi-extension",
+    "coding-agent",
     "compaction",
     "context",
     "session-history"
