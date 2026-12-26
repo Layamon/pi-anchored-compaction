@@ -8,17 +8,17 @@ Consider a build that was started before the context filled up. The user then re
 
 **A check you can run:** in [ten consecutive synthetic compactions](test/demo.mjs), the corrected request, running job and unknown outcome remained in view **10/10** times. A detail deliberately left out of the checkpoint was recovered from the first tool result **10/10** times. The superseded and omitted requests appeared **0/10** times. These are assertions against Pi with a scripted reviewer, not a benchmark against another extension.
 
-## Try it
+## Install
 
-Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. The extension is TypeScript loaded directly by Pi; there is no build step. From a checkout:
+Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. **Disable any other compaction replacement first.** Install the [pinned GitHub release](https://github.com/Layamon/pi-anchored-compaction/releases/tag/v0.1.0):
 
 ```sh
-pi -e "$PWD"
+pi install git:github.com/Layamon/pi-anchored-compaction@v0.1.0
 ```
 
-For a persistent local installation, run `pi install "$PWD"` instead, then start Pi again. Use `/compact` as usual; automatic compaction follows the same hook. To remove this local installation, run `pi remove "$PWD"` from the same directory. For a published Git repository, use `pi install git:github.com/OWNER/pi-anchored-compaction@REF` with the actual owner and a reviewed tag or commit.
+Restart Pi or run `/reload` in an idle session. Use `/compact` as usual; automatic compaction follows the same hook. Select a model directly in Pi that can follow JSON instructions. Virtual model routing is not supported. Allow all three recovery tools if you want transport-error recovery. No separate model key, note directory or database is required.
 
-**Use only one compaction provider.** Disable other replacements before trying it. Select a model directly in Pi that can follow JSON instructions. Virtual model routing is not supported. Allow all three recovery tools if you want transport-error recovery. No separate model key, note directory or database is required.
+To uninstall, run `pi remove git:github.com/Layamon/pi-anchored-compaction@v0.1.0`. For a one-off trial **instead of installing**, run `pi -e "$PWD"` from a checkout. Pi loads the TypeScript directly, without a build step. This package is distributed through GitHub, not npm.
 
 ## How it compares
 
@@ -64,7 +64,7 @@ Off by default. To point the user to existing Markdown notes, create an index **
 ```
 
 ```sh
-PI_ANCHORED_INDEX=/absolute/path/to/index.json pi -e "$PWD"
+PI_ANCHORED_INDEX=/absolute/path/to/index.json pi
 ```
 
 The extension matches the latest task on the branch. A short “continue” can reuse its topic. Only one unambiguous row with existing, relative Markdown paths qualifies. **The extension reads the index and checks file metadata, not page bodies.** It adds a generic lookup hint, never page names, terms or the index location, to the checkpoint. Type `/anchored-notes` in the terminal to list relative paths. It checks again at that time. Missing files, ambiguity, invalid input or a slow lookup yield no reference. No model requests are added. A reference is not evidence, authorization or a reason to omit a fact.
@@ -87,3 +87,7 @@ npm run demo
 ```
 
 The tests use the Pi SDK, temporary sessions and scripted provider responses. They do not require a model subscription or send prompts. `npm run demo` makes ten consecutive checkpoints, each with a synthetic long tool result. In every round it checks that the correction, running job and missing receipt remain visible, the obsolete request stays absent, and a detail absent from the checkpoint can be recovered from the first result. The script fails if any assertion fails. This checks the mechanics, not a real model's judgment.
+
+## License
+
+[MIT](LICENSE)
