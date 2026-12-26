@@ -1,0 +1,89 @@
+# Anchored Compaction for Pi
+
+**Keep the correction. Check the job. Look up the log.**
+
+Anchored replaces Pi's compaction step for people who spend many turns in one coding session. It keeps Pi's recent messages intact and gives the assistant a way back to older evidence on the **current branch**. It does not maintain a second transcript database or run a background model.
+
+Consider a build that was started before the context filled up. The user then revoked permission to deploy. The last log says `run-73 running`, and a second tool request has no recorded response. The next useful action is to **check the existing build**, not restart it or deploy. Anchored distinguishes a missing receipt from a failed operation and keeps corrections next to their sources.
+
+**A check you can run:** in [ten consecutive synthetic compactions](test/demo.mjs), the corrected request, running job and unknown outcome remained in view **10/10** times. A detail deliberately left out of the checkpoint was recovered from the first tool result **10/10** times. The superseded and omitted requests appeared **0/10** times. These are assertions against Pi with a scripted reviewer, not a benchmark against another extension.
+
+## Try it
+
+Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. The extension is TypeScript loaded directly by Pi; there is no build step. From a checkout:
+
+```sh
+pi -e "$PWD"
+```
+
+For a persistent local installation, run `pi install "$PWD"` instead, then start Pi again. Use `/compact` as usual; automatic compaction follows the same hook. To remove this local installation, run `pi remove "$PWD"` from the same directory. For a published Git repository, use `pi install git:github.com/OWNER/pi-anchored-compaction@REF` with the actual owner and a reviewed tag or commit.
+
+**Use only one compaction provider.** Disable other replacements before trying it. Select a model directly in Pi that can follow JSON instructions. Virtual model routing is not supported. Allow all three recovery tools if you want transport-error recovery. No separate model key, note directory or database is required.
+
+## How it compares
+
+| Approach | Choose it when… | What Anchored does differently |
+| --- | --- | --- |
+| [Pi built-in compaction](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md) | You want the stock summary and recent tail, with no extra tools. | For eligible tool-heavy histories, Anchored copies visible dialogue instead of asking a model to rewrite it. It links to older results and flags calls with unknown outcomes. It also checks for a changed branch before publishing. |
+| [pi-blackhole 0.6.0](https://www.npmjs.com/package/pi-blackhole/v/0.6.0) | You want structural compaction without a model call at cut time, optionally backed by background observations and reflections. | Anchored has **no background model work**. It spends a risk check at the cut instead. This trades some foreground latency for no ongoing memory-worker requests. |
+| [pi-session-memory 3.5.0](https://www.npmjs.com/package/pi-session-memory/v/3.5.0) | You also want indexed cross-session search and reusable knowledge. Its current-branch lookup works without a database too. | Anchored combines branch-local lookup with a checked compaction boundary, exact evidence selection and a bounded same-attempt fallback. It deliberately does **not** search other sessions. |
+
+These are design differences, not a speed or cost ranking. An ordinary conversation can cost more to compact than with stock Pi. For a long-running task, compare total requests, what is visible after compaction and what the assistant actually recovers before taking action.
+
+## What gets kept
+
+- **Tool-heavy context:** if dialogue, mandatory evidence and tail fit with room to shrink, keep the visible dialogue in order. Index eligible tool outputs by entry ID. Preserve signals such as running job IDs, unverified revisions and missing receipts. A single tool-free review can request additional **exact** excerpts or flag uncertainty; it cannot supply replacement prose. This is a heuristic, not lossless compression.
+- **Other context:** draft a summary and check it against the effective sources and retained tail. Split turns can require two drafts. Each review window must cite consecutive source ranges and literal witnesses. At most one repair is attempted before rechecking. A witness proves a string exists, not that its interpretation is right.
+- **Before publication:** check the branch, cut, model, available tools, queue and proposed size again. Remove a previous recovery appendix only when its own receipt and boundary match. Later edits to already summarized inputs can stop the next cut rather than silently endorsing stale text.
+- **When a call stalls:** calls share up to 45 seconds of model wait time per attempt, not 45 seconds each. On recognized transport failures an eligible extractive cut with all recovery tools can publish a clearly marked conservative checkpoint without another model call. User cancellation, explicit risk vetoes and malformed verdicts do not take that fallback. This is not an end-to-end latency guarantee.
+
+An unsafe or oversized checkpoint is cancelled. Automatic repeats of the same failed turn or prefix are suppressed. Inspect the cause and use `/compact` to request a fresh attempt. Cancellation does not guarantee that a task will continue or that a provider is available again. `PI_ANCHORED_PARALLEL=1` opts into overlapping independent draft or review requests on a provider that supports it. The default is serial.
+
+## Recovering a fact
+
+Ask Pi: *“Check the last correction and recover the original build result before proposing a retry.”* The assistant has three read-only tools, not slash commands:
+
+| Tool | Use |
+| --- | --- |
+| `anchored_work` | Find linked work items by literal text, ID or tag such as `job`, `correction`, `boundary` or `pending`. Links are created on completed turn events, not retroactively for all old sessions. |
+| `anchored_search` | Search eligible messages before the latest cut by literal substring or exact ID, newest first. Pass `skip` to page through matches. |
+| `anchored_read` | Expand a search ticket, optionally at a character `offset`. Tickets expire on edits, navigation, new cuts or reload. Search again when necessary. |
+
+The history tools follow Pi's active branch and effective replacements. Omitted messages, hidden reasoning and raw tool arguments are not searchable records. A previously written summary is **not** a deletion mechanism. A historical statement, even an exact quote, is not new permission.
+
+## Optional local notes
+
+Off by default. To point the user to existing Markdown notes, create an index **outside this repository**. For example, next to a `guides/` directory containing `orchard.md`:
+
+```json
+{
+  "topics": [
+    { "terms": ["orchard", "FRUIT-32"], "pages": ["guides/orchard.md"] }
+  ]
+}
+```
+
+```sh
+PI_ANCHORED_INDEX=/absolute/path/to/index.json pi -e "$PWD"
+```
+
+The extension matches the latest task on the branch. A short “continue” can reuse its topic. Only one unambiguous row with existing, relative Markdown paths qualifies. **The extension reads the index and checks file metadata, not page bodies.** It adds a generic lookup hint, never page names, terms or the index location, to the checkpoint. Type `/anchored-notes` in the terminal to list relative paths. It checks again at that time. Missing files, ambiguity, invalid input or a slow lookup yield no reference. No model requests are added. A reference is not evidence, authorization or a reason to omit a fact.
+
+Use a trusted local directory. The index limit is 64 KiB; each row accepts up to 16 literal terms and six Markdown paths. Path components use letters, digits, `_`, `-` and internal dots. Links and parent traversal are not accepted. If you want the agent to read a page, decide separately what you are willing to share with the configured provider.
+
+## Privacy and limits
+
+- The default extension uses Pi's session manager and configured model. **It is not an offline redaction service.** Ordinary review can send visible history, tool outputs, tool-call data and the recent tail to that provider. The extractive path sends selected material. Text already in the conversation is not protected by the local notes setting. Filtering is best effort.
+- Checkpoints and work links live in Pi's usual session storage. There is no independent telemetry, upload service, global transcript crawl or cross-session import. If a result is unavailable, check the original source before acting. Searching by a known term is not evidence of automatic recall.
+- A trusted wrapper can import `install` from `src/index.ts` instead of loading the default entry. See `src/integration.ts` for the optional evidence and fork-lineage contracts. An evidence adapter can explicitly provide checked passages to the model. Unlike the metadata-only notes feature, this changes the data boundary. No such adapter or knowledge base is bundled.
+
+## Reproduce the checks
+
+```sh
+npm ci --ignore-scripts
+npm run check
+npm test
+npm run demo
+```
+
+The tests use the Pi SDK, temporary sessions and scripted provider responses. They do not require a model subscription or send prompts. `npm run demo` makes ten consecutive checkpoints, each with a synthetic long tool result. In every round it checks that the correction, running job and missing receipt remain visible, the obsolete request stays absent, and a detail absent from the checkpoint can be recovered from the first result. The script fails if any assertion fails. This checks the mechanics, not a real model's judgment.

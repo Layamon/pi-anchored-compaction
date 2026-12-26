@@ -1,0 +1,27 @@
+# Public source only. Local indexes, traces and scratch files stay untracked.
+/*
+!/README.md
+!/LICENSE
+!/package.json
+!/package-lock.json
+!/tsconfig.json
+!/.gitignore
+!/src/
+/src/*
+!/src/*.ts
+!/test/
+/test/*
+!/test/*.mjs
+
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+*.tgz
+*.log
+.env*
+.npmrc
+.pi/
+.vscode/
+.idea/
+.DS_Store

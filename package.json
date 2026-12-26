@@ -1,0 +1,42 @@
+{
+  "name": "pi-anchored-compaction",
+  "version": "0.1.0",
+  "description": "Pi checkpoints that keep corrections, flag uncertain tool outcomes and link back to branch-local evidence.",
+  "type": "module",
+  "private": true,
+  "keywords": [
+    "pi-package",
+    "compaction",
+    "context",
+    "session-history"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "src/*.ts",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "demo": "node test/demo.mjs",
+    "check": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "typebox": "1.3.27",
+    "@types/node": "22.19.19",
+    "typescript": "5.9.3"
+  }
+}
