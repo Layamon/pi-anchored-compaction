@@ -42,6 +42,8 @@ export class Attempt {
   deadline?: number;
   recovery = false;
   transportFailure = false;
+  legacyDeferral = false;
+  deferredIssues?: { count: number; kinds: string[]; fingerprints: string[] };
   extractive?: { restored: number; deferred: number; indexed: number; recovery: boolean };
   // Only valid while this proposal still owns the original session and leaf.
   failure?: () => { episode: string; prefix: string; recoverable: boolean } | undefined;
@@ -66,6 +68,8 @@ export class Attempt {
   // Reason is an internal code, never provider text or a model's explanation.
   report(reason: string) {
     return { engine: 'pi-anchored-compaction/v1', reason, ms: Math.round(performance.now() - this.started),
-      steps: this.steps, issues: this.issues, knowledge: this.knowledge, extractive: this.extractive };
+      steps: this.steps, issues: this.issues, knowledge: this.knowledge, extractive: this.extractive,
+      ...(this.deferredIssues ? { deferredIssues: this.deferredIssues } : {}),
+      ...(this.legacyDeferral ? { legacyDeferral: true } : {}) };
   }
 }

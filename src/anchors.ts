@@ -7,6 +7,7 @@ import { digest } from './work.ts';
 
 export type Anchor = { id: string; edit?: string; hash: string; length?: number };
 export type Checkpoint = { version: 1; attempt: string; session: string; parent: string; cut: string;
+  deferredTail?: { id: string; hash: string }[];
   bodyHash: string; appendixLength: number; anchors: Anchor[]; detached?: string[]; tailHash: string; inheritedGap: boolean };
 function requireSafe(ok: unknown, reason: string): asserts ok {
   if (!ok) throw new CompactionError(reason);

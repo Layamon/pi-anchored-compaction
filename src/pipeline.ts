@@ -209,7 +209,7 @@ export function pipeline(pi: ExtensionAPI, sdk: Serializer, begin: Begin, integr
           if (item?.totalTokens) pi.appendUsage({ kind: 'compaction', provider: model.provider, model: model.id, usage: item,
             note: window ? `${step}:${window}` : step });
         }
-        if (failure && trace.steps.length) {
+        if (failure && (trace.steps.length || trace.legacyDeferral)) {
           const diagnostics = trace.report(event.signal.aborted ? 'aborted' : reason);
           pi.appendEntry(failureType, { ...failure, diagnostics });
         }

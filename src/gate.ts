@@ -1,16 +1,16 @@
 import { isDeepStrictEqual } from 'node:util';
-import { estimateTokens, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry } from '@earendil-works/pi-coding-agent';
+import { buildSessionProjection, estimateTokens, findCutPoint, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import { CompactionError, prepareInput } from './prepare.ts';
 import { fileSection, type Begin, type Generate } from './pipeline.ts';
-import { failureType, Progress } from './attempt.ts';
-import { fitsReview, planLedger, verifyLedger } from './ledger.ts';
+import { failureType, Progress, type Attempt } from './attempt.ts';
+import { fitsReview, includePreviousPreviews, planLedger, verifyLedger } from './ledger.ts';
 import { notesHint } from './notes.ts';
 import { appendixTitle, inheritedQuotes, recognized, type Anchor, type Checkpoint } from './anchors.ts';
 import { toolNames, type Integration, type Evidence } from './integration.ts';
-import { estimate, verify, type Source } from './review.ts';
+import { estimate, verify, type Audit, type Source } from './review.ts';
 import { editsOn, missingResult, searchableToolText, sensitive, shellOutput, shellStatus, visibleText } from './source.ts';
 import { digest, tags, workItems } from './work.ts';
-import { previousBlocks, sameOperation, type Block } from './rollup.ts';
+import { previousBlocks, sameOperation, type Block, type Rollup } from './rollup.ts';
 
 type Message = SessionBeforeCompactEvent['preparation']['messagesToSummarize'][number];
 function checkpoint(details: unknown) {
@@ -119,6 +119,18 @@ function surface(pi: ExtensionAPI, ctx: ExtensionContext) {
   const active = pi.getActiveTools();
   const tools = pi.getAllTools().filter(t => active.includes(t.name)).map(t => [t.name, t.description, t.parameters]);
   return { prompt: ctx.getSystemPrompt(), tools, active, model: ctx.model?.id, provider: ctx.model?.provider, thinking: ctx.thinkingLevel };
+}
+
+// Compatibility for the old writer only. That reason was emitted *after*
+// a successful extractive verdict and validation of every required key.
+// No other failure, missing receipt or cancelled attempt is eligible.
+function optionalFailure(data: unknown) {
+  const saved = data as { recoverable?: boolean; diagnostics?: ReturnType<Attempt['report']> } | undefined;
+  const d = saved?.diagnostics;
+  const first = d?.steps?.[0];
+  return saved?.recoverable === false && d?.engine === 'pi-anchored-compaction/v1' &&
+    d.reason === 'unknown deferred source' && d.extractive?.recovery === false &&
+    d.steps?.length === 1 && first?.stage === 'verify' && first.window === 1 && first.status === 'ok';
 }
 
 export function gate(pi: ExtensionAPI, integration: Integration = {}) {
@@ -261,7 +273,15 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     const tailTokens = projection.entries.slice(pos).flatMap(r => r.messages).reduce((n, m) => n + estimateTokens(m), 0);
     const before = projection.messages.reduce((n, m) => n + estimateTokens(m), 0);
     let ledger = planLedger(history, tail, knowledge, budget, before - tailTokens, integration.legacy, earlier,
-      earlier ? sameOperation(branch) : undefined);
+      earlier ? sameOperation(branch) : undefined, branch);
+    // Never put a reference to the still-editable tail into summary text.
+    // Carry it only while the exact observation remains on this branch.
+    if (ledger && prior?.session === session && prior.deferredTail?.length) {
+      const pending = new Map(prior.deferredTail.map(item => [item.id, item.hash]));
+      for (const s of [...history, ...tail]) {
+        if (ledger.allowed.ids.has(s.id) && pending.get(s.id) === hash(s)) ledger.pending.add(s.id);
+      }
+    }
     let preserved = anchors(branch, prior?.anchors ?? [], sources, ledger ? history[0]?.body ?? '' : undefined);
     const inherited = inheritedQuotes(integration.copiedFrom, ctx, branch, last, prior, preserved.missing);
     const inheritedGap = last?.type === 'compaction' && (!prior || prior.session !== session || prior.inheritedGap);
@@ -292,10 +312,24 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     }
     if (event.reason !== 'manual') {
       const repeat = blocked?.episode === episode || blocked?.prefix === prefix;
-      // A cancelled or explicitly unsafe review never authorizes a fallback.
-      // On pressure, only an eligible extractive cut may replace a repeated
-      // transport failure, and it must pass all publication checks.
-      trace.recovery = !!(ledger && repeat && blocked?.recoverable && (event.reason === 'overflow' || p.tokensBefore >= budget));
+      // Never buy another model call. A persisted pre-upgrade optional-ID
+      // failure may have a moving cut, but must still be in the same turn.
+      const pressure = event.reason === 'overflow' || p.tokensBefore >= budget;
+      if (ledger && pressure && !local && saved?.episode === episode && optionalFailure(saved) && marker) {
+        // Reconstruct the failed cut, not today's preview ranking. The raw
+        // cut helper can disagree on edited inputs, so require the original
+        // prefix fingerprint AND its presence in today's effective prefix.
+        const rows = buildSessionProjection(branch.slice(0, branch.indexOf(marker))).entries;
+        const entries = rows.map(r => r.sourceEntry);
+        const start = rows.findIndex(e => e.sourceEntry.type === 'compaction' && e.messages.length) + 1;
+        const { firstKeptEntryIndex: at } = findCutPoint(entries, start, entries.length, p.settings.keepRecentTokens);
+        const previous = inventory(rows.slice(0, at), human, integration.legacy);
+        requireSafe(entries[at] && hash([policy, entries[at].id, previous]) === saved.prefix &&
+          isDeepStrictEqual(previous, sources.slice(0, previous.length)), 'cannot verify the previous deferred cut');
+        includePreviousPreviews(ledger, history.slice(0, previous.length));
+        trace.legacyDeferral = true;
+      }
+      trace.recovery = trace.legacyDeferral || !!(ledger && pressure && repeat && blocked?.recoverable);
       requireSafe(!repeat || trace.recovery, 'automatic retry suppressed for this failed turn or prefix');
       requireSafe(!integration.suppressRetry?.(branch, session), 'automatic retry suppressed for a previous failure');
     }
@@ -328,8 +362,8 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     };
     const finish = async (draft: string, generate: Generate) => {
       if (!ledger && unresolved.length) draft += '\n' + unresolved.join('\n');
-      const extract = () => verifyLedger(ledger!, draft, appendix, tail, knowledge, budget, generate, check, trace, event.customInstructions);
-      const result = ledger ? await extract().catch(error => {
+      const extract = () => verifyLedger(ledger!, draft, appendix, tail, knowledge, budget, generate, check, trace, event.customInstructions, available.length === 3);
+      const result: { summary: string; audit: Audit[]; rollup?: Rollup; tailPending?: Source[] } = ledger ? await extract().catch(error => {
         // Pi gets only one overflow recovery attempt. Fall back *inside* this
         // hook, before Pi decides whether the interrupted turn may resume.
         if (!trace.transportFailure || trace.recovery || event.signal.aborted || available.length !== 3) throw error;
@@ -357,7 +391,10 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
         key === branchKey(ctx, sm.getBranch()) && p.firstKeptEntryId === cut, 'session, model, tools or queue changed during review');
       requireSafe(performance.now() - trace.started < 60_000, 'compaction exceeded time budget');
       const cp = { version: 1 as const, session, parent, cut, attempt, inheritedGap, bodyHash: digest(summary), appendixLength: appendix.length,
-        ...('rollup' in result ? { rollup: result.rollup } : {}),
+        ...(result.rollup ? { rollup: result.rollup } : {}),
+        ...(result.tailPending?.length ? {
+          deferredTail: result.tailPending.map(s => ({ id: s.id, hash: hash(s) })),
+        } : {}),
         anchors: preserved.refs, ...(inherited.ids.length ? { detached: inherited.ids } : {}), tailHash: hash(tail), audit,
         pending: knowledge.pending, proofs: knowledge.refs.map(p => p.id), ...(knowledge.topic ? { topic: knowledge.topic } : {}),
         diagnostics: trace.report(trace.recovery ? 'conservative' : 'verified') };
