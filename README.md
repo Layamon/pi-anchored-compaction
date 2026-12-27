@@ -6,11 +6,11 @@ Anchored replaces Pi's compaction step for people who spend many turns in one co
 
 Consider a build that was started before the context filled up. The user then revoked permission to deploy. The last log says `run-73 running`, and a second tool request has no recorded response. The next useful action is to **check the existing build**, not restart it or deploy. Anchored distinguishes a missing receipt from a failed operation and keeps corrections next to their sources.
 
-**A check you can run:** in [ten consecutive synthetic compactions](https://github.com/Layamon/pi-anchored-compaction/blob/v0.1.0/test/demo.mjs), the corrected request, running job and unknown outcome remained in view **10/10** times. A detail deliberately left out of the checkpoint was recovered from the first tool result **10/10** times. The superseded and omitted requests appeared **0/10** times. These are assertions against Pi with a scripted reviewer, not a benchmark against another extension.
+**A check you can run on main:** [thirty consecutive synthetic compactions](test/rollup.test.mjs) check that a correction, an open task, a rejected approach and a missing result stay visible. Each round looks up an omitted detail in the original tool result. The test also checks that the checkpoint size levels off under a stable workload. It uses Pi with scripted responses, not a live-model benchmark.
 
 ## Install
 
-Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. **Disable any other compaction replacement first.** Install the [npm package](https://www.npmjs.com/package/pi-anchored-compaction/v/0.1.0):
+Tested with Pi 1.12.0 and Node 24. Use Node 22.19 or newer. **Disable any other compaction replacement first.** For the [released npm package](https://www.npmjs.com/package/pi-anchored-compaction/v/0.1.0):
 
 ```sh
 pi install npm:pi-anchored-compaction@0.1.0
@@ -18,9 +18,11 @@ pi install npm:pi-anchored-compaction@0.1.0
 
 Prefer Git? Use `pi install git:github.com/Layamon/pi-anchored-compaction@v0.1.0` **instead**. The [GitHub tag](https://github.com/Layamon/pi-anchored-compaction/tree/v0.1.0) and npm package contain the same extension code. Install only one.
 
+**Rolling checkpoints are on main, not in 0.1.0.** To try them, review a checkout of this branch and run `pi -e "$PWD"` from the checkout instead of installing a release.
+
 Restart Pi or run `/reload` in an idle session. Use `/compact` as usual; automatic compaction follows the same hook. Select a model directly in Pi that can follow JSON instructions. Virtual model routing is not supported. Allow all three recovery tools if you want transport-error recovery. No separate model key, note directory or database is required.
 
-To uninstall, replace `pi install` with `pi remove` in the command you used. For a one-off trial **instead of installing**, run `pi -e "$PWD"` from a checkout. Pi loads the TypeScript directly, without a build step.
+To uninstall, replace `pi install` with `pi remove` in the command you used. Pi loads the TypeScript directly, without a build step.
 
 ## How it compares
 
@@ -31,6 +33,14 @@ To uninstall, replace `pi install` with `pi remove` in the command you used. For
 | [pi-session-memory 3.5.0](https://www.npmjs.com/package/pi-session-memory/v/3.5.0) | You also want indexed cross-session search and reusable knowledge. Its current-branch lookup works without a database too. | Anchored combines branch-local lookup with a checked compaction boundary, exact evidence selection and a bounded same-attempt fallback. It deliberately does **not** search other sessions. |
 
 These are design differences, not a speed or cost ranking. An ordinary conversation can cost more to compact than with stock Pi. For a long-running task, compare total requests, what is visible after compaction and what the assistant actually recovers before taking action.
+
+## Rolling checkpoints (main)
+
+A previous extractive checkpoint used to become a quote inside the next one. On a long task, even the list of old log IDs could grow at every cut. Anchored now records character ranges and a checksum alongside the checkpoint, not another copy of its text. With the recovery tools available, the next eligible cut uses those ranges to merge older observations with the new dialogue.
+
+- Identical user messages keep their latest position. Distinct requests and corrections remain in order. Missing tool receipts, review warnings and important evidence travel forward. Equivalent polls can coalesce when the same tool reports the same identified job; an intervening state change matters.
+- Recent progress and cues for decisions, unfinished work and measurements stay visible. The same review request can rescue older, routine-looking material by exact key. A timeout on that path retains uncertain candidates rather than silently retiring them. Earlier log details remain searchable on the active branch.
+- Older extractive checkpoints can be upgraded when their audit and source boundaries match. Unrecognized or foreign history is not parsed as trusted structure. Independent open items, distinct constraints and unverified results can still grow. This is not a fixed-size or lossless memory.
 
 ## What gets kept
 
@@ -81,7 +91,7 @@ Use a trusted local directory. The index limit is 64 KiB; each row accepts up to
 
 ## Reproduce the checks
 
-Use a [source checkout](https://github.com/Layamon/pi-anchored-compaction/tree/v0.1.0) for these commands. The npm package contains the runtime, README and license, not the test fixtures.
+Use a checkout of this branch for these commands. The npm package contains the runtime, README and license, not the test fixtures.
 
 ```sh
 npm ci --ignore-scripts
@@ -90,7 +100,7 @@ npm test
 npm run demo
 ```
 
-The tests use the Pi SDK, temporary sessions and scripted provider responses. They do not require a model subscription or send prompts. `npm run demo` makes ten consecutive checkpoints, each with a synthetic long tool result. In every round it checks that the correction, running job and missing receipt remain visible, the obsolete request stays absent, and a detail absent from the checkpoint can be recovered from the first result. The script fails if any assertion fails. This checks the mechanics, not a real model's judgment.
+The tests use the Pi SDK, temporary sessions and scripted provider responses. They do not require a model subscription or send prompts. `npm run demo` makes thirty consecutive checkpoints, each with a synthetic long tool result. In every round it checks that the correction, running job and missing receipt remain visible, the obsolete request stays absent, and a detail absent from the checkpoint can be recovered from the first result. The script fails if any assertion fails. This checks the mechanics, not a real model's judgment.
 
 ## Feedback
 

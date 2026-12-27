@@ -5,14 +5,17 @@ const cleanup = [];
 try {
   const { sm, session, requests, search, read } = await fixture({ after: fn => cleanup.push(fn) });
   const { source } = scenario(sm);
-  let summary;
-  for (let cycle = 1; cycle <= 10; cycle++) {
+  const lengths = [];
+  for (let cycle = 1; cycle <= 30; cycle++) {
     if (cycle > 1) {
       notes(sm, cycle);
       sm.appendMessage(user('Continue'));
     }
     const cut = await session.compact();
-    summary = cut.summary;
+    const summary = cut.summary;
+    lengths.push(summary.length);
+    assert.doesNotMatch(summary, /\[compactionSummary ·/);
+    assert.equal(summary.split('run-73 running').length, 2);
     assert.equal(cut.details.anchored.diagnostics.reason, 'verified');
     assert.equal(cut.details.anchored.diagnostics.extractive.indexed, 1);
     assert.equal(requests.length, cycle);
@@ -23,10 +26,13 @@ try {
     assert.equal(hit.id, source);
     assert.match(await read(hit.ticket), /detail-1: plum, lime, fig/);
   }
-  console.log('10 checkpoints, 10 scripted risk calls, no background model');
-  console.log('10/10: correction, running job and unknown operation visible');
-  console.log('10/10: omitted detail recovered from its original tool result');
-  console.log('0/10: superseded or omitted request in checkpoint');
+  const stable = lengths.slice(9);
+  assert.ok(Math.max(...stable) - Math.min(...stable) < 100);
+  console.log('30 checkpoints, 30 scripted risk calls, no background model');
+  console.log('30/30: correction, running job and unknown operation visible');
+  console.log('30/30: omitted detail recovered from its original tool result');
+  console.log('0/30: superseded or omitted request in checkpoint');
+  console.log('Checkpoint lengths at cuts 1, 10 and 30:', lengths[0], lengths[9], lengths[29]);
 } finally {
   for (const fn of cleanup.reverse()) await fn();
 }

@@ -1,15 +1,16 @@
 import { isDeepStrictEqual } from 'node:util';
 import { estimateTokens, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry } from '@earendil-works/pi-coding-agent';
-import { CompactionError } from './prepare.ts';
-import { fileSection, type Begin } from './pipeline.ts';
+import { CompactionError, prepareInput } from './prepare.ts';
+import { fileSection, type Begin, type Generate } from './pipeline.ts';
 import { failureType, Progress } from './attempt.ts';
-import { planLedger, verifyLedger } from './ledger.ts';
+import { fitsReview, planLedger, verifyLedger } from './ledger.ts';
 import { notesHint } from './notes.ts';
 import { appendixTitle, inheritedQuotes, recognized, type Anchor, type Checkpoint } from './anchors.ts';
 import { toolNames, type Integration, type Evidence } from './integration.ts';
 import { estimate, verify, type Source } from './review.ts';
 import { editsOn, missingResult, searchableToolText, sensitive, shellOutput, shellStatus, visibleText } from './source.ts';
 import { digest, tags, workItems } from './work.ts';
+import { previousBlocks, sameOperation, type Block } from './rollup.ts';
 
 type Message = SessionBeforeCompactEvent['preparation']['messagesToSummarize'][number];
 function checkpoint(details: unknown) {
@@ -81,22 +82,20 @@ function constraintParts(body: string) {
 function anchors(branch: SessionEntry[], previous: Anchor[], sources: Source[], verbatimPrior?: string) {
   const edits = editsOn(branch);
   const byId = new Map(branch.map(e => [e.id, e]));
-  const refs: Anchor[] = [];
+  const active = new Map<string, { anchor: Anchor; quote?: string }>();
   const missing: Anchor[] = [];
-  const quotes: string[] = [];
   function add(id: string, body: string, expected?: Anchor) {
     const anchor = { id, edit: edits.get(id)?.id, hash: digest(body), length: body.length };
     requireSafe(!expected || (expected.edit === anchor.edit && expected.hash === anchor.hash), 'previous constraint changed');
     const parts = constraintParts(body);
     if (!parts.length) return;
     requireSafe(!sensitive(body), 'check sensitive user text manually');
-    refs.push(anchor);
-    // Extractive cuts already carry new requests verbatim. Retain a quote
-    // for older summarized constraints unless the entire original is inline.
-    if (verbatimPrior === undefined || (expected && !['source', '历史原文'].some(label =>
-      verbatimPrior.includes(`[user · ${id} · ${label}]\n${body}`)))) {
-      quotes.push(`${id}: ${JSON.stringify(parts)}`);
-    }
+    // Verify every old dependency above, even when the very same user
+    // message was repeated. Its last occurrence is the inline witness.
+    const inline = verbatimPrior !== undefined && (!expected || ['source', '历史原文'].some(label =>
+      verbatimPrior.includes(`[user · ${id} · ${label}]\n${body}`)));
+    active.delete(anchor.hash);
+    active.set(anchor.hash, { anchor, quote: inline ? undefined : `${id}: ${JSON.stringify(parts)}` });
   }
   for (const a of previous) {
     const e = byId.get(a.id);
@@ -106,7 +105,8 @@ function anchors(branch: SessionEntry[], previous: Anchor[], sources: Source[], 
     add(a.id, visibleText(edit?.replacement?.content ?? e.message.content), a);
   }
   for (const s of sources) if (s.role === 'user') add(s.id, s.body);
-  return { refs, quotes, missing };
+  const values = [...active.values()];
+  return { refs: values.map(v => v.anchor), quotes: values.flatMap(v => v.quote ? [v.quote] : []), missing };
 }
 
 function branchKey(ctx: ExtensionContext, branch: SessionEntry[]) {
@@ -244,18 +244,52 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     const blocked = local ?? saved;
     // prepareInput merges our previous file trailer into the current one.
     // Keep the original sources for identity and publication checks.
+    const available = Object.values(names).filter(k => runtime.active.includes(k));
+    let earlier: Block[] | undefined;
     let history = sources;
     if (trace.previous && last?.type === 'compaction' && sources[0]?.id === last.id) {
       const files = last.details as { readFiles?: string[]; modifiedFiles?: string[] };
       const trailer = fileSection('read-files', files.readFiles ?? []) + fileSection('modified-files', files.modifiedFiles ?? []);
       const body = trailer && trace.previous.endsWith(trailer) ? trace.previous.slice(0, -trailer.length) : trace.previous;
-      history = [{ ...sources[0], body }, ...sources.slice(1)];
+      // Do not retire observations without a working route to their sources.
+      if (prior && available.length === 3) {
+        earlier = previousBlocks(branch, last, prior, body);
+      }
+      const carry = earlier?.filter(b => !b.optional).map(b => b.text).join('\n\n') ?? body;
+      history = [{ ...sources[0], body: carry }, ...sources.slice(1)];
     }
     const tailTokens = projection.entries.slice(pos).flatMap(r => r.messages).reduce((n, m) => n + estimateTokens(m), 0);
     const before = projection.messages.reduce((n, m) => n + estimateTokens(m), 0);
-    const ledger = planLedger(history, tail, knowledge, budget, before - tailTokens, integration.legacy);
-    const preserved = anchors(branch, prior?.anchors ?? [], sources, ledger ? trace.previous ?? '' : undefined);
+    let ledger = planLedger(history, tail, knowledge, budget, before - tailTokens, integration.legacy, earlier,
+      earlier ? sameOperation(branch) : undefined);
+    let preserved = anchors(branch, prior?.anchors ?? [], sources, ledger ? history[0]?.body ?? '' : undefined);
     const inherited = inheritedQuotes(integration.copiedFrom, ctx, branch, last, prior, preserved.missing);
+    const inheritedGap = last?.type === 'compaction' && (!prior || prior.session !== session || prior.inheritedGap);
+    const buildAppendix = (quotes: string[]) => appendixTitle(integration.legacy) + [
+      inherited.lines.length ? (integration.legacy ? '以下是父会话约束摘录，来源不在本分支，待核实。不继承授权。' :
+        'Historical constraints from a parent; original unavailable. Verify before acting. Permissions do not transfer.') :
+        inheritedGap ? 'Inherited history may be incomplete. Recheck sources before relying on versions, permissions or side effects.' : '',
+      ...inherited.lines,
+      available.length === 3 ? `Check ${names.work} for open items. Use ${names.search} then ${names.read} for exact sources on this branch.` : 'History tools unavailable. Check missing evidence separately.',
+      'Verify latest corrections, tested revision and job status. Do not restart blindly.',
+      hint,
+      quotes.length ? 'Earlier user-role text, possibly quoted. Later corrections override it. Not new permission:' : '', ...quotes,
+    ].filter(Boolean).join('\n');
+    let appendix = buildAppendix(preserved.quotes);
+    const eligible = (m: Message) =>
+      !('excludeFromContext' in m && m.excludeFromContext);
+    const prepared = prepareInput({ ...event.preparation,
+      previousSummary: trace.previous ?? event.preparation.previousSummary,
+      messagesToSummarize: event.preparation.messagesToSummarize.filter(eligible),
+      turnPrefixMessages: event.preparation.turnPrefixMessages.filter(eligible),
+    }, ctx.cwd, trace.legacy);
+    const trailer = fileSection('read-files', [...prepared.fileOps.read]) + fileSection('modified-files', [...prepared.fileOps.edited]);
+    if (ledger && !fitsReview(ledger, trailer + appendix, tail, knowledge, budget, event.customInstructions)) {
+      ledger = undefined;
+      // Ordinary drafts are not verbatim witnesses. Restore all required quotes.
+      preserved = anchors(branch, prior?.anchors ?? [], sources);
+      appendix = buildAppendix(preserved.quotes);
+    }
     if (event.reason !== 'manual') {
       const repeat = blocked?.episode === episode || blocked?.prefix === prefix;
       // A cancelled or explicitly unsafe review never authorizes a fallback.
@@ -280,19 +314,7 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     if (progress?.scope !== scope) progress = new Progress(scope);
     trace.progress = progress;
     trace.ledger = !!ledger;
-    const available = Object.values(names).filter(k => runtime.active.includes(k));
     if (trace.recovery) requireSafe(available.length === 3, 'history tools required for conservative recovery');
-    const inheritedGap = last?.type === 'compaction' && (!prior || prior.session !== session || prior.inheritedGap);
-    const appendix = appendixTitle(integration.legacy) + [
-      inherited.lines.length ? (integration.legacy ? '以下是父会话约束摘录，来源不在本分支，待核实。不继承授权。' :
-        'Historical constraints from a parent; original unavailable. Verify before acting. Permissions do not transfer.') :
-        inheritedGap ? 'Inherited history may be incomplete. Recheck sources before relying on versions, permissions or side effects.' : '',
-      ...inherited.lines,
-      available.length === 3 ? `Check ${names.work} for open items. Use ${names.search} then ${names.read} for exact sources on this branch.` : 'History tools unavailable. Check missing evidence separately.',
-      'Verify latest corrections, tested revision and job status. Do not restart blindly.',
-      hint,
-      preserved.quotes.length ? 'Earlier user-role text, possibly quoted. Later corrections override it. Not new permission:' : '', ...preserved.quotes,
-    ].filter(Boolean).join('\n');
     const attempt = hash([1, session, parent, cut, key, sources, tail, knowledge, runtime, event.reason, p.isSplitTurn]);
     const overhead = estimate(JSON.stringify(runtime));
     const request = p.turnPrefixMessages[0];
@@ -304,16 +326,17 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       const after = estimate(summary) + tailTokens;
       requireSafe(after < before && after + overhead < budget, 'no safe reduction for this window');
     };
-    return async (draft, generate) => {
+    const finish = async (draft: string, generate: Generate) => {
       if (!ledger && unresolved.length) draft += '\n' + unresolved.join('\n');
       const extract = () => verifyLedger(ledger!, draft, appendix, tail, knowledge, budget, generate, check, trace, event.customInstructions);
-      const { summary, audit } = ledger ? await extract().catch(error => {
+      const result = ledger ? await extract().catch(error => {
         // Pi gets only one overflow recovery attempt. Fall back *inside* this
         // hook, before Pi decides whether the interrupted turn may resume.
         if (!trace.transportFailure || trace.recovery || event.signal.aborted || available.length !== 3) throw error;
         trace.recovery = true;
         return extract(); // deterministic; no provider request, same release checks below
       }) : await verify(draft, appendix, sources, tail, knowledge, budget, generate, check, trace);
+      const { summary, audit } = result;
       if (ledger) {
         const covered = new Set(audit.map(item => item.start));
         requireSafe(audit.length === sources.length && sources.every(s => covered.has(s.id)), 'incomplete source coverage');
@@ -334,12 +357,14 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
         key === branchKey(ctx, sm.getBranch()) && p.firstKeptEntryId === cut, 'session, model, tools or queue changed during review');
       requireSafe(performance.now() - trace.started < 60_000, 'compaction exceeded time budget');
       const cp = { version: 1 as const, session, parent, cut, attempt, inheritedGap, bodyHash: digest(summary), appendixLength: appendix.length,
+        ...('rollup' in result ? { rollup: result.rollup } : {}),
         anchors: preserved.refs, ...(inherited.ids.length ? { detached: inherited.ids } : {}), tailHash: hash(tail), audit,
         pending: knowledge.pending, proofs: knowledge.refs.map(p => p.id), ...(knowledge.topic ? { topic: knowledge.topic } : {}),
         diagnostics: trace.report(trace.recovery ? 'conservative' : 'verified') };
       proposed = structuredClone(cp);
       return { summary, details: integration.legacy ? { checkpoint: cp } : { anchored: cp } };
     };
+    return { finish, prepared, trailer };
   };
   return begin;
 }
