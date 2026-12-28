@@ -64,17 +64,18 @@ export function registerHistory(pi: ExtensionAPI, legacy = false) {
   pi.on('session_compact', reset);
   pi.registerTool({
     name: names.search, label: 'Search compacted history',
-    description: 'Find earlier text or exact message ID in this branch before the last cut. Literal search, newest first. Historical data only; check later corrections, never infer permission.',
-    parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 160 }), skip: Type.Optional(Type.Integer({ minimum: 0 })) }),
-    async execute(_, { query, skip = 0 }, signal, _update, ctx) {
+    description: 'Find earlier text or exact message ID on this branch before the last cut. Set listResults=true to page through eligible tool results without a keyword. Newest first. Historical data only; check later corrections, never infer permission.',
+    parameters: Type.Object({ query: Type.Optional(Type.String({ minLength: 1, maxLength: 160 })),
+      listResults: Type.Optional(Type.Boolean()), skip: Type.Optional(Type.Integer({ minimum: 0 })) }),
+    async execute(_, { query = '', listResults = false, skip = 0 }, signal, _update, ctx) {
       const view = prefix(ctx.sessionManager, legacy);
       const q = query.trim().toLowerCase();
-      if (!view || !q || sensitive(q)) return report({ matches: [] });
+      if (!view || (!q && !listResults) || sensitive(q)) return report({ matches: [] });
       const matches = [];
       for (let i = view.end - 1; i >= 0; i--) {
         signal?.throwIfAborted();
         const r = view.row(i);
-        if (!r) continue;
+        if (!r || (listResults && r.role !== 'toolResult' && r.role !== 'bashExecution')) continue;
         const pos = q === r.id ? 0 : r.body.toLowerCase().indexOf(q);
         if (pos < 0) continue;
         if (skip > 0) { skip--; continue; }

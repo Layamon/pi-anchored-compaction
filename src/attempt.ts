@@ -43,6 +43,7 @@ export class Attempt {
   recovery = false;
   transportFailure = false;
   legacyDeferral = false;
+  ordinaryRecovery?: 'draft' | 'review' | 'persisted';
   deferredIssues?: { count: number; kinds: string[]; fingerprints: string[] };
   extractive?: { restored: number; deferred: number; indexed: number; recovery: boolean };
   // Only valid while this proposal still owns the original session and leaf.
@@ -70,6 +71,7 @@ export class Attempt {
     return { engine: 'pi-anchored-compaction/v1', reason, ms: Math.round(performance.now() - this.started),
       steps: this.steps, issues: this.issues, knowledge: this.knowledge, extractive: this.extractive,
       ...(this.deferredIssues ? { deferredIssues: this.deferredIssues } : {}),
+      ...(this.ordinaryRecovery ? { ordinaryRecovery: this.ordinaryRecovery } : {}),
       ...(this.legacyDeferral ? { legacyDeferral: true } : {}) };
   }
 }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Evidence } from './integration.ts';
 import type { Attempt } from './attempt.ts';
 import type { Generate } from './pipeline.ts';
-import { CompactionError } from './prepare.ts';
+import { CompactionError, isTimeout } from './prepare.ts';
 import { sensitive } from './source.ts';
 
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -171,6 +171,10 @@ export async function verify(body: string, appendix: string, sources: Source[], 
     const width = trace.parallel ? 2 : 1;
     for (let i = 0; i < chunks.length; i += width) {
       const batch = await Promise.allSettled(chunks.slice(i, i + width).map((part, j) => review(part, i + j)));
+      // An independent rejection takes precedence over a sibling timeout.
+      for (const result of batch) {
+        if (result.status === 'rejected' && !isTimeout(result.reason)) throw result.reason;
+      }
       for (const result of batch) {
         if (result.status === 'rejected') throw result.reason;
         audit.push(...result.value.audit);

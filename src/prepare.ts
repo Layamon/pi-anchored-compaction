@@ -15,13 +15,21 @@ const diagnostic = /\b(?:error|fatal|panic|exception|failed|failure|assertion|ti
 // Only local diagnostics may reach the UI or summary. Provider errors can quote request data.
 export class CompactionError extends Error {}
 
+export function isTimeout(error: unknown) {
+  return error instanceof CompactionError && error.message === 'provider timeout';
+}
+
 export function modelFailure(message = "") {
   if (/flagged for possible|content.policy|content.filter|refusal|^WebSocket closed 1008\b/i.test(message)) return "provider policy refusal";
   if (/context (?:window|length)|context_length_exceeded|^WebSocket closed 1009\b/i.test(message)) return "provider context limit";
   // Pi may translate a 429 or WebSocket close before returning stopReason=error.
   if (/request (?:was )?aborted|user cancel(?:led|ed)/i.test(message)) return "summary aborted";
-  if (/timed? ?out|ETIMEDOUT/i.test(message)) return "provider timeout";
   if (/\b429\b|rate.limit|too many requests|^You have hit your ChatGPT usage limit\b/i.test(message)) return "provider rate limit";
+  if (/\b(?:401|403|unauthorized|forbidden|permission denied)\b/i.test(message)) return "provider failure";
+  // Provider messages can quote settings (e.g. timeout=45000) on unrelated
+  // failures. Only recognize a timeout event, not an arbitrary substring.
+  if (/^(?:HTTP(?:\/\d(?:\.\d)?)?\s+)?(?:408\s+Request|504\s+Gateway)\s+Timeout\b/i.test(message.trim()) ||
+      /\bETIMEDOUT\b|\btimed out\b|^(?:(?:request|provider|network|connection) )?timeout[.!]?$/i.test(message.trim())) return "provider timeout";
   if (/^WebSocket (?:error|closed(?: 1006)?|stream closed before response\.completed)$|^Codex stream ended without a stop reason$|\bECONNRESET\b/i.test(message)) return "provider connection error";
   if (/network|connection|fetch failed/i.test(message)) return "provider connection error";
   return "provider failure";

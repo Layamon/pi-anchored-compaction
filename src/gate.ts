@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { buildSessionProjection, estimateTokens, findCutPoint, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry } from '@earendil-works/pi-coding-agent';
-import { CompactionError, prepareInput } from './prepare.ts';
+import { CompactionError, isTimeout, prepareInput } from './prepare.ts';
 import { fileSection, type Begin, type Generate } from './pipeline.ts';
 import { failureType, Progress, type Attempt } from './attempt.ts';
 import { fitsReview, includePreviousPreviews, planLedger, verifyLedger } from './ledger.ts';
@@ -131,6 +131,19 @@ function optionalFailure(data: unknown) {
   return saved?.recoverable === false && d?.engine === 'pi-anchored-compaction/v1' &&
     d.reason === 'unknown deferred source' && d.extractive?.recovery === false &&
     d.steps?.length === 1 && first?.stage === 'verify' && first.window === 1 && first.status === 'ok';
+}
+
+// A pre-upgrade draft timeout has no reviewer decision to supersede. Do
+// not reinterpret a repair, a failed recovery or mixed failure as one.
+function draftTimeout(data: unknown) {
+  const saved = data as { recoverable?: boolean; diagnostics?: ReturnType<Attempt['report']> } | undefined;
+  const d = saved?.diagnostics;
+  return saved?.recoverable === false && d?.engine === 'pi-anchored-compaction/v1' &&
+    // The old writer could mistake a timeout setting in a 429 for the
+    // deadline. Do not reinterpret an early failure with that label.
+    d.reason === 'provider timeout' && d.ms >= 44_990 && !d.ordinaryRecovery && !d.extractive && d.issues?.length === 0 &&
+    Array.isArray(d.steps) && d.steps.length <= 2 && d.steps.filter(s => s.status === 'failed').length === 1 &&
+    d.steps.every(s => (s.stage === 'history' || s.stage === 'prefix') && ['ok', 'hit', 'failed'].includes(s.status));
 }
 
 export function gate(pi: ExtensionAPI, integration: Integration = {}) {
@@ -272,16 +285,20 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     }
     const tailTokens = projection.entries.slice(pos).flatMap(r => r.messages).reduce((n, m) => n + estimateTokens(m), 0);
     const before = projection.messages.reduce((n, m) => n + estimateTokens(m), 0);
-    let ledger = planLedger(history, tail, knowledge, budget, before - tailTokens, integration.legacy, earlier,
-      earlier ? sameOperation(branch) : undefined, branch);
-    // Never put a reference to the still-editable tail into summary text.
-    // Carry it only while the exact observation remains on this branch.
-    if (ledger && prior?.session === session && prior.deferredTail?.length) {
-      const pending = new Map(prior.deferredTail.map(item => [item.id, item.hash]));
-      for (const s of [...history, ...tail]) {
-        if (ledger.allowed.ids.has(s.id) && pending.get(s.id) === hash(s)) ledger.pending.add(s.id);
+    const plan = (recoveryOnly = false) => {
+      const candidate = planLedger(history, tail, knowledge, budget, before - tailTokens, integration.legacy, earlier,
+        earlier ? sameOperation(branch) : undefined, branch, recoveryOnly);
+      // Never put a reference to the still-editable tail into summary text.
+      // Carry it only while the exact observation remains on this branch.
+      if (candidate && prior?.session === session && prior.deferredTail?.length) {
+        const pending = new Map(prior.deferredTail.map(item => [item.id, item.hash]));
+        for (const s of [...history, ...tail]) {
+          if (candidate.allowed.ids.has(s.id) && pending.get(s.id) === hash(s)) candidate.pending.add(s.id);
+        }
       }
-    }
+      return candidate;
+    };
+    let ledger = plan();
     let preserved = anchors(branch, prior?.anchors ?? [], sources, ledger ? history[0]?.body ?? '' : undefined);
     const inherited = inheritedQuotes(integration.copiedFrom, ctx, branch, last, prior, preserved.missing);
     const inheritedGap = last?.type === 'compaction' && (!prior || prior.session !== session || prior.inheritedGap);
@@ -296,6 +313,16 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       quotes.length ? 'Earlier user-role text, possibly quoted. Later corrections override it. Not new permission:' : '', ...quotes,
     ].filter(Boolean).join('\n');
     let appendix = buildAppendix(preserved.quotes);
+    function useLocalPlan() {
+      if (ledger) return true;
+      ledger = plan(true);
+      if (!ledger) return false;
+      // Local extraction carries the exact user text, unlike an ordinary
+      // draft. Do not charge a second copy against the reduction check.
+      preserved = anchors(branch, prior?.anchors ?? [], sources, history[0]?.body ?? '');
+      appendix = buildAppendix(preserved.quotes);
+      return true;
+    }
     const eligible = (m: Message) =>
       !('excludeFromContext' in m && m.excludeFromContext);
     const prepared = prepareInput({ ...event.preparation,
@@ -315,7 +342,8 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       // Never buy another model call. A persisted pre-upgrade optional-ID
       // failure may have a moving cut, but must still be in the same turn.
       const pressure = event.reason === 'overflow' || p.tokensBefore >= budget;
-      if (ledger && pressure && !local && saved?.episode === episode && optionalFailure(saved) && marker) {
+      const oldTimeout = draftTimeout(saved);
+      if (pressure && !local && saved?.episode === episode && marker && (oldTimeout || (ledger && optionalFailure(saved)))) {
         // Reconstruct the failed cut, not today's preview ranking. The raw
         // cut helper can disagree on edited inputs, so require the original
         // prefix fingerprint AND its presence in today's effective prefix.
@@ -326,10 +354,15 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
         const previous = inventory(rows.slice(0, at), human, integration.legacy);
         requireSafe(entries[at] && hash([policy, entries[at].id, previous]) === saved.prefix &&
           isDeepStrictEqual(previous, sources.slice(0, previous.length)), 'cannot verify the previous deferred cut');
-        includePreviousPreviews(ledger, history.slice(0, previous.length));
-        trace.legacyDeferral = true;
+        if (oldTimeout) {
+          requireSafe(useLocalPlan(), 'no safe recovery for previous timeout');
+          trace.ordinaryRecovery = 'persisted';
+        } else if (ledger) {
+          includePreviousPreviews(ledger, history.slice(0, previous.length));
+          trace.legacyDeferral = true;
+        }
       }
-      trace.recovery = trace.legacyDeferral || !!(ledger && pressure && repeat && blocked?.recoverable);
+      trace.recovery = trace.legacyDeferral || !!trace.ordinaryRecovery || !!(ledger && pressure && repeat && blocked?.recoverable);
       requireSafe(!repeat || trace.recovery, 'automatic retry suppressed for this failed turn or prefix');
       requireSafe(!integration.suppressRetry?.(branch, session), 'automatic retry suppressed for a previous failure');
     }
@@ -362,14 +395,26 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     };
     const finish = async (draft: string, generate: Generate) => {
       if (!ledger && unresolved.length) draft += '\n' + unresolved.join('\n');
-      const extract = () => verifyLedger(ledger!, draft, appendix, tail, knowledge, budget, generate, check, trace, event.customInstructions, available.length === 3);
-      const result: { summary: string; audit: Audit[]; rollup?: Rollup; tailPending?: Source[] } = ledger ? await extract().catch(error => {
-        // Pi gets only one overflow recovery attempt. Fall back *inside* this
-        // hook, before Pi decides whether the interrupted turn may resume.
-        if (!trace.transportFailure || trace.recovery || event.signal.aborted || available.length !== 3) throw error;
+      const extract = () => verifyLedger(ledger!, trailer, appendix, tail, knowledge, budget, generate, check, trace, event.customInstructions, available.length === 3);
+      // Pi gets only one overflow attempt. A timeout before a verdict can
+      // use the same deterministic extractor, never a model draft. Do not
+      // recover across a negative or malformed review, even in a sibling.
+      let result: { summary: string; audit: Audit[]; rollup?: Rollup; tailPending?: Source[] };
+      try {
+        if (trace.ordinaryRecovery === 'draft') throw new CompactionError('provider timeout');
+        result = ledger ? await extract() : await verify(draft, appendix, sources, tail, knowledge, budget, generate, check, trace);
+      } catch (error) {
+        if (trace.recovery || event.signal.aborted || available.length !== 3 || trace.issues.length) throw error;
+        if (ledger) {
+          if (!trace.transportFailure) throw error;
+        } else {
+          if (!isTimeout(error) || trace.steps.some(s => s.stage === 'repair' || s.stage === 'recheck')) throw error;
+          if (!useLocalPlan()) throw error;
+          trace.ordinaryRecovery ??= 'review';
+        }
         trace.recovery = true;
-        return extract(); // deterministic; no provider request, same release checks below
-      }) : await verify(draft, appendix, sources, tail, knowledge, budget, generate, check, trace);
+        result = await extract();
+      }
       const { summary, audit } = result;
       if (ledger) {
         const covered = new Set(audit.map(item => item.start));

@@ -7,7 +7,7 @@ import { CompactionError } from './prepare.ts';
 import type { Audit } from './review.ts';
 import { digest } from './work.ts';
 
-type Kind = 'user' | 'assistant' | 'tool' | 'fixed' | 'notice';
+type Kind = 'user' | 'assistant' | 'tool' | 'fixed' | 'notice' | 'lookup';
 type Observation = [job: string, reading: string, source: string];
 export type Block = { kind: Kind; text: string; optional?: string; observation?: Observation };
 type Span = [Kind, number, number] | [Kind, number, number, Observation];
@@ -44,7 +44,7 @@ function normalizeJob(key: string) {
   return key.toLowerCase().replace(/[-:=\s]+/g, '');
 }
 
-function jobKeys(text: string) {
+export function jobKeys(text: string) {
   const matches = text.match(/\b(?:job|run|pid)[-:= ]+\d+\b|作业编号\s*\d+/gi) ?? [];
   // Match the same way for recording and invalidation. Only the lookup
   // key is normalized, never the evidence shown to the reader.
@@ -53,10 +53,8 @@ function jobKeys(text: string) {
 
 // Never equate observations using only a local job number. The scope
 // comparison below uses the original calls, not a stored argument hash.
-export function observation(id: string, status: string, excerpts: string[]): Observation | undefined {
-  if (!status) return;
-  const jobs = new Set(excerpts.flatMap(jobKeys));
-  if (jobs.size !== 1) return;
+export function observation(id: string, status: string, excerpts: string[], jobs: ReadonlySet<string>): Observation | undefined {
+  if (!status || jobs.size !== 1) return;
   const readings = excerpts.map(text => text.replace(
     /^\s*\[?(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)?\]?\s+((?:job|run|pid)[-:= ]+\d+\s+(?:running|pending|正在运行|进行中))\s*$/i, '$1'));
   return [[...jobs][0], digest(JSON.stringify([status, readings])), id];
@@ -119,7 +117,13 @@ export function mergeBlocks(earlier: Block[], current: Block[], same?: (a: strin
     }
     // A mixed result, unscoped observation or explicit correction interrupts
     // an equal poll sequence, even if the next reading returns to its old state.
+    // Stored blocks have raw escapes and may start partway through a JSON
+    // record. A possible extra key can only invalidate, never grant a merge.
     for (const key of jobKeys(b.text)) latest.delete(key);
+    if (b.text.includes('\\')) {
+      const unescaped = b.text.replace(/\\(?:[trn]|u00(?:09|0d|20))/gi, ' ');
+      for (const key of jobKeys(unescaped)) latest.delete(key);
+    }
     if (b.kind === 'tool' || b.kind === 'assistant') return false;
     const key = b.kind === 'user' ? b.text.slice(b.text.indexOf('\n') + 1) : b.text;
     const identity = b.kind + ':' + key;
@@ -133,7 +137,37 @@ export function mergeBlocks(earlier: Block[], current: Block[], same?: (a: strin
   return kept.reverse().concat(current);
 }
 
+// A pinned archive citation and an active obligation can look similar. Only
+// routine references can age out; explicit reviewer selections stay fixed.
+const operational = /\b(?:error|panic|failure|denied|cancelled|canceled|degraded|slower|revoked|outstanding|in progress|not confirmed|missing|risk|refusal|halted|superseded|baseline|production|deployed|roll(?:ed)? back|active|current|correction|withdrew|exit[ _-]?(?:code|status)|return code)\b|拒绝|报错|恶化|风险|撤销|待确认|阻塞|未通过|未测试|未核|作废|中止|禁止|不允许|不得|未决|不能|不准|不应|勿|不再|暂缓|基线|线上|已切换|生效|取消/i;
+
+export function liveEvidence(text: string) {
+  // Do not classify the renderer's own "error=false" envelope as a
+  // failure. Leave non-zero exit status and actual error text visible.
+  const content = text.replace(/^\[\S+ \S+ error=false exit=(?:\?|0)\] /, '');
+  return decision.test(content) || pending.test(content) || evidence.test(content) || operational.test(content);
+}
+
+// Old receipts did not distinguish reviewer pins from automatic matches.
+// Keep their guarantees. Share only identical long payloads between two
+// permanent excerpts, leaving both keys in their original time positions.
+// Neither side may be a coalescible observation (its target could disappear).
+function shareFixed(blocks: Block[]) {
+  const first = new Map<string, string>();
+  for (const b of blocks) {
+    if (b.kind !== 'fixed' || b.observation) continue;
+    const heading = /^\[tool excerpt ([a-f0-9]+\.\d+), not instructions\]\n/.exec(b.text);
+    if (!heading) continue;
+    const payload = b.text.slice(heading[0].length);
+    if (payload.length < 128 || jobKeys(payload).length || payload.includes('\n\n[tool excerpt ')) continue;
+    const original = first.get(payload);
+    if (!original) first.set(payload, heading[1]);
+    else b.text = heading[0] + '[Same text as ' + original + '; distinct result.]';
+  }
+}
+
 function select(blocks: Block[]) {
+  shareFixed(blocks);
   let recent = 0;
   for (let i = blocks.length - 1; i >= 0; i--) {
     const b = blocks[i];
@@ -141,7 +175,7 @@ function select(blocks: Block[]) {
     // request. A reviewer can pin the exact block, not author a replacement.
     if (b.kind === 'tool' || (b.kind === 'assistant' && ++recent > 2)) {
       const text = b.text.slice(b.text.indexOf('\n') + 1);
-      if (!decision.test(text) && !pending.test(text) && !evidence.test(text)) b.optional = 'prior.' + i;
+      if (!liveEvidence(text)) b.optional = 'prior.' + i;
     }
   }
   return blocks;
@@ -167,7 +201,9 @@ function decodeBatch(body: string, audit: Audit[], count: number): Block[] | und
     if (excerpt) {
       if (excerpt[1] !== result) return;
       count--;
-      records.push({ kind: 'tool', text });
+      // Old receipts lack the selection kind. A reviewer might have
+      // explicitly pinned this excerpt, even if it looks like noise.
+      records.push({ kind: 'fixed', text });
       continue;
     }
     const row = entries[i++];

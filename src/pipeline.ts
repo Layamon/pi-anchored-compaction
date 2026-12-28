@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Usage } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from '@earendil-works/pi-coding-agent';
-import { CompactionError, extensionLabel, modelFailure, serializePrepared } from './prepare.ts';
+import { CompactionError, extensionLabel, isTimeout, modelFailure, serializePrepared } from './prepare.ts';
 import { sensitive, visibleText } from './source.ts';
 import type { Integration } from './integration.ts';
 import { Attempt, failureType, type Stage } from './attempt.ts';
@@ -161,20 +161,31 @@ export function pipeline(pi: ExtensionAPI, sdk: Serializer, begin: Begin, integr
       // Independent inputs and distinct routing IDs. Serial unless explicitly enabled.
       let summary = trace.ledger ? '' : previousSummary ?? "";
       let progress: string | undefined;
-      if (historyInput && prefixInput && trace.parallel) {
-        const jobs = [generate(historyInput), generate(prefixInput, undefined, 'prefix')];
-        try {
-          [summary, progress] = await Promise.all(jobs);
-        } catch (error) {
-          sibling.abort();
-          await Promise.allSettled(jobs);
-          throw error;
+      try {
+        if (historyInput && prefixInput && trace.parallel) {
+          const jobs = [generate(historyInput), generate(prefixInput, undefined, 'prefix')];
+          try {
+            [summary, progress] = await Promise.all(jobs);
+          } catch (error) {
+            sibling.abort();
+            for (const job of await Promise.allSettled(jobs)) {
+              if (job.status === 'rejected' && job.reason !== sibling.signal.reason && !isTimeout(job.reason)) throw job.reason;
+            }
+            throw error;
+          }
+        } else {
+          if (historyInput) summary = await generate(historyInput);
+          if (prefixInput) progress = await generate(prefixInput, undefined, 'prefix');
         }
-      } else {
-        if (historyInput) summary = await generate(historyInput);
-        if (prefixInput) progress = await generate(prefixInput, undefined, 'prefix');
+      } catch (error) {
+        if (!isTimeout(error) || event.signal.aborted || trace.ledger) throw error;
+        // Neither a successful sibling nor a partial draft is a witness.
+        // The gate must construct a fresh local projection or reject it.
+        trace.ordinaryRecovery = 'draft';
+        summary = '';
+        progress = undefined;
       }
-      signal.throwIfAborted();
+      event.signal.throwIfAborted();
       stage = "merge";
       if (progress && request.role === "user") {
         summary += "\n\n---\n\n**Turn Context (split turn; user role, verify origin and later corrections):**\n\n" +
@@ -192,7 +203,7 @@ export function pipeline(pi: ExtensionAPI, sdk: Serializer, begin: Begin, integr
       summary += trailer;
       stage = "review";
       const checked = await finish(summary, generate);
-      signal.throwIfAborted();
+      event.signal.throwIfAborted();
       const total = usage.length ? usage.map(u => u.item).reduce(addUsage) : undefined;
       return { compaction: { summary: checked.summary, firstKeptEntryId, tokensBefore, usage: total,
         details: { readFiles, modifiedFiles, ...checked.details } } };
@@ -209,7 +220,7 @@ export function pipeline(pi: ExtensionAPI, sdk: Serializer, begin: Begin, integr
           if (item?.totalTokens) pi.appendUsage({ kind: 'compaction', provider: model.provider, model: model.id, usage: item,
             note: window ? `${step}:${window}` : step });
         }
-        if (failure && (trace.steps.length || trace.legacyDeferral)) {
+        if (failure && (trace.steps.length || trace.legacyDeferral || trace.ordinaryRecovery)) {
           const diagnostics = trace.report(event.signal.aborted ? 'aborted' : reason);
           pi.appendEntry(failureType, { ...failure, diagnostics });
         }
