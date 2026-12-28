@@ -10,7 +10,7 @@ import { toolNames, type Integration, type Evidence } from './integration.ts';
 import { estimate, verify, type Audit, type Source } from './review.ts';
 import { editsOn, missingResult, searchableToolText, sensitive, shellOutput, shellStatus, visibleText } from './source.ts';
 import { digest, tags, workItems } from './work.ts';
-import { previousBlocks, sameOperation, type Block, type Rollup } from './rollup.ts';
+import { previousBlocks, type Block, type Rollup } from './rollup.ts';
 
 type Message = SessionBeforeCompactEvent['preparation']['messagesToSummarize'][number];
 function checkpoint(details: unknown) {
@@ -133,17 +133,27 @@ function optionalFailure(data: unknown) {
     d.steps?.length === 1 && first?.stage === 'verify' && first.window === 1 && first.status === 'ok';
 }
 
-// A pre-upgrade draft timeout has no reviewer decision to supersede. Do
-// not reinterpret a repair, a failed recovery or mixed failure as one.
+// A pre-upgrade draft timeout has no reviewer decision to supersede. Only
+// the old draft path could report the original timeout when extraction
+// found no plan. Never reinterpret a repair, veto or mixed failure.
 function draftTimeout(data: unknown) {
   const saved = data as { recoverable?: boolean; diagnostics?: ReturnType<Attempt['report']> } | undefined;
   const d = saved?.diagnostics;
-  return saved?.recoverable === false && d?.engine === 'pi-anchored-compaction/v1' &&
-    // The old writer could mistake a timeout setting in a 429 for the
-    // deadline. Do not reinterpret an early failure with that label.
-    d.reason === 'provider timeout' && d.ms >= 44_990 && !d.ordinaryRecovery && !d.extractive && d.issues?.length === 0 &&
-    Array.isArray(d.steps) && d.steps.length <= 2 && d.steps.filter(s => s.status === 'failed').length === 1 &&
-    d.steps.every(s => (s.stage === 'history' || s.stage === 'prefix') && ['ok', 'hit', 'failed'].includes(s.status));
+  if (saved?.recoverable !== false || d?.engine !== 'pi-anchored-compaction/v1' ||
+      d.reason !== 'provider timeout' || !(d.ms >= 44_990) || d.extractive || d.issues?.length !== 0 ||
+      !Array.isArray(d.steps) || d.steps.length > 2 ||
+      !d.steps.every(s => (s.stage === 'history' || s.stage === 'prefix') && ['ok', 'hit', 'failed'].includes(s.status))) return false;
+  const failed = d.steps.filter(s => s.status === 'failed');
+  if (failed.length !== 1) return false;
+  if (d.ordinaryRecovery === undefined) return true;
+  // A serial prefix spends what is left of the first uncached request's
+  // deadline. Do not mistake an early error or a cached draft for a wait.
+  const first = d.steps.find(s => !s.cached && s.status !== 'hit');
+  const stop = failed[0];
+  if (d.ordinaryRecovery !== 'draft' || !first || stop.cached ||
+      ![first.startMs, stop.startMs, stop.ms].every(n => Number.isSafeInteger(n) && n >= 0)) return false;
+  const end = stop.startMs + stop.ms;
+  return stop.startMs >= first.startMs && end <= d.ms + 1 && end >= Math.min(first.startMs + 45_000, 55_000) - 10;
 }
 
 export function gate(pi: ExtensionAPI, integration: Integration = {}) {
@@ -283,11 +293,16 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       const carry = earlier?.filter(b => !b.optional).map(b => b.text).join('\n\n') ?? body;
       history = [{ ...sources[0], body: carry }, ...sources.slice(1)];
     }
-    const tailTokens = projection.entries.slice(pos).flatMap(r => r.messages).reduce((n, m) => n + estimateTokens(m), 0);
-    const before = projection.messages.reduce((n, m) => n + estimateTokens(m), 0);
+    // Compare the *same* replaced prefix in each unit. Pi's projected
+    // message estimate and our UTF-8 request allowance can be very far
+    // apart. Neither the retained tail nor a replayed prompt is savings.
+    const bytesEstimate = (rows: Source[]) => rows.reduce((n, s) => n + estimate(s.body), 0);
+    const prefixTokens = bytesEstimate(sources);
+    const projectedPrefix = older.flatMap(r => r.messages).reduce((n, m) => n + (m.role === 'system' ? 0 : estimateTokens(m)), 0);
+    const tailTokens = Math.max(bytesEstimate(tail),
+      projection.entries.slice(pos).flatMap(r => r.messages).reduce((n, m) => n + estimateTokens(m), 0));
     const plan = (recoveryOnly = false) => {
-      const candidate = planLedger(history, tail, knowledge, budget, before - tailTokens, integration.legacy, earlier,
-        earlier ? sameOperation(branch) : undefined, branch, recoveryOnly);
+      const candidate = planLedger(history, tail, knowledge, budget, prefixTokens, integration.legacy, earlier, branch, recoveryOnly, ctx.cwd);
       // Never put a reference to the still-editable tail into summary text.
       // Carry it only while the exact observation remains on this branch.
       if (candidate && prior?.session === session && prior.deferredTail?.length) {
@@ -390,8 +405,10 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       requireSafe(unresolved.every(note => summary.includes(note)), 'missing unconfirmed tool status');
       requireSafe(summary.trim() && !sensitive(summary), 'empty or potentially sensitive checkpoint');
       if (p.isSplitTurn && request?.role === 'user') requireSafe(summary.includes(visibleText(request.content)), 'missing split request');
-      const after = estimate(summary) + tailTokens;
-      requireSafe(after < before && after + overhead < budget, 'no safe reduction for this window');
+      const projected = estimateTokens({ role: 'compactionSummary', summary, timestamp: 0, tokensBefore: p.tokensBefore });
+      const cost = estimate(summary);
+      requireSafe(projected < projectedPrefix && cost < prefixTokens && cost + tailTokens + overhead < budget,
+        'no safe reduction for this window');
     };
     const finish = async (draft: string, generate: Generate) => {
       if (!ledger && unresolved.length) draft += '\n' + unresolved.join('\n');
@@ -409,7 +426,7 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
           if (!trace.transportFailure) throw error;
         } else {
           if (!isTimeout(error) || trace.steps.some(s => s.stage === 'repair' || s.stage === 'recheck')) throw error;
-          if (!useLocalPlan()) throw error;
+          requireSafe(useLocalPlan(), 'no safe reduction after timeout');
           trace.ordinaryRecovery ??= 'review';
         }
         trace.recovery = true;

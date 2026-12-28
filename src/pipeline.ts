@@ -89,6 +89,8 @@ export function pipeline(pi: ExtensionAPI, sdk: Serializer, begin: Begin, integr
     if (!model || model.api === "pi-virtual") return { cancel: true };
     if (event.signal.aborted) return { cancel: true };
 
+    const run = ctx.signal;
+    const parent = ctx.sessionManager.getLeafId();
     const sibling = new AbortController();
     const signal = AbortSignal.any([event.signal, sibling.signal]);
     const usage: { item: Usage; step: Stage; window?: number }[] = [];
@@ -213,6 +215,12 @@ export function pipeline(pi: ExtensionAPI, sdk: Serializer, begin: Begin, integr
       // Do not pin a draft rejected before it could even be checked.
       if (trace.progress && !trace.progress.resume && stage === 'review') trace.progress.drafts.clear();
       const failure = trace.failure?.();
+      // In a running tool loop Pi refreshes the projection and continues
+      // even after { cancel: true }. Stop only that still-current automatic
+      // continuation, not a manual attempt, queue change or user cancellation.
+      const pause = event.reason === 'threshold' && event.preparation.tokensBefore >=
+        model.contextWindow - event.preparation.settings.reserveTokens && run && run === ctx.signal &&
+        !run.aborted && !event.signal.aborted && !ctx.hasPendingMessages() && ctx.sessionManager.getLeafId() === parent;
       // The host installs no compaction entry on failure. Persist only counters
       // and internal classifications, never drafts, prompts or model gap prose.
       if (!trace.failure || failure) {
@@ -225,10 +233,14 @@ export function pipeline(pi: ExtensionAPI, sdk: Serializer, begin: Begin, integr
           pi.appendEntry(failureType, { ...failure, diagnostics });
         }
       }
-      if (!event.signal.aborted && ctx.hasUI) {
+      if (pause) ctx.abort();
+      if ((pause || !event.signal.aborted) && ctx.hasUI) {
         const last = trace.issues.at(-1);
         const where = last ? ` ${last.stage}:${last.window} ${last.kind}${last.count ? ' ×' + last.count : ''} ${last.categories.join('/')}` : '';
-        ctx.ui.notify(`${trace.legacy ? '压缩已取消：' : ''}Compaction cancelled: ${reason}.${where} Check the context before retrying /compact.`, 'warning');
+        const action = pause ? (trace.legacy ? '上下文不足，已暂停自动续写。核对后用 /compact，成功后继续。' :
+          'Automatic continuation paused: context full. Check the context and use /compact before continuing.') :
+          'Check the context before retrying /compact.';
+        ctx.ui.notify(`${trace.legacy ? '压缩已取消：' : ''}Compaction cancelled: ${reason}.${where} ${action}`, 'warning');
       }
       return { cancel: true as const };
     }

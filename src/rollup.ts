@@ -1,5 +1,8 @@
 // A checkpoint is the only copy of these excerpts. Its receipt indexes whole
 // rendered blocks, never a parsed transcript or a second store of message text.
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import { recognized, type Checkpoint } from './anchors.ts';
@@ -7,7 +10,7 @@ import { CompactionError } from './prepare.ts';
 import type { Audit } from './review.ts';
 import { digest } from './work.ts';
 
-type Kind = 'user' | 'assistant' | 'tool' | 'fixed' | 'notice' | 'lookup';
+type Kind = 'user' | 'assistant' | 'tool' | 'receipt' | 'read' | 'fixed' | 'notice' | 'lookup';
 type Observation = [job: string, reading: string, source: string];
 export type Block = { kind: Kind; text: string; optional?: string; observation?: Observation };
 type Span = [Kind, number, number] | [Kind, number, number, Observation];
@@ -62,7 +65,7 @@ export function observation(id: string, status: string, excerpts: string[], jobs
 
 // Resolve only when two observations would otherwise coalesce. Tool inputs
 // stay on this branch: don't persist them or pass them to the risk model.
-export function sameOperation(branch: SessionEntry[]) {
+export function operations(branch: SessionEntry[], readCwd?: string) {
   let positions: Map<string, number> | undefined;
   const edited = new Set(branch.flatMap(e => e.type === 'context_edit' ? [e.targetId] : []));
   function callFor(id: string) {
@@ -81,15 +84,58 @@ export function sameOperation(branch: SessionEntry[]) {
       return;
     }
   }
-  return (a: string, b: string) => {
+  const same = (a: string, b: string) => {
     const first = callFor(a), second = callFor(b);
     return !!first && !!second && first.name === second.name && isDeepStrictEqual(first.arguments, second.arguments);
   };
+  // Inspect intervening reads even without excerpts. Interleaved paths do
+  // not break a run, but A -> unremarkable B -> A on one path does. The
+  // path only narrows candidates: compare the full calls and both results.
+  const reads = new Map<string, string>();
+  type Read = { range: Record<string, unknown>; content: unknown; details: unknown; aliases: Map<string, string> };
+  const latest = new Map<string, Read>();
+  if (readCwd) for (const entry of branch) {
+    if (entry.type !== 'message' || entry.message.role !== 'toolResult' || entry.message.toolName !== 'read') continue;
+    const { path, ...range } = callFor(entry.id)?.arguments ?? {};
+    if (typeof path !== 'string' || !path) {
+      latest.clear();
+      continue;
+    }
+    // Group aliases for invalidation only. Never use today's filesystem
+    // to infer what a historical read saw or merge distinct spellings.
+    let key: string;
+    try {
+      const name = path.startsWith('file://') ? fileURLToPath(path) :
+        /^(?:~$|~\/)/.test(path) ? join(homedir(), path.slice(2)) : path;
+      key = resolve(readCwd, name).normalize('NFC').toLowerCase();
+    } catch {
+      latest.clear();
+      continue;
+    }
+    const { content, details, isError } = entry.message;
+    if (isError) {
+      latest.delete(key);
+      continue;
+    }
+    let group = latest.get(key);
+    if (!group || !isDeepStrictEqual(group.range, range) || !isDeepStrictEqual(group.content, content) ||
+        !isDeepStrictEqual(group.details, details)) {
+      group = { range, content, details, aliases: new Map() };
+      latest.set(key, group);
+    }
+    const previous = group.aliases.get(path);
+    if (previous && same(previous, entry.id)) reads.set(previous, entry.id);
+    group.aliases.set(path, entry.id);
+  }
+  return { same, reads };
 }
 
-// Never drop a current source. Only adjacent equal readings of the same
-// job can replace one another; A → B → A is not a single observation.
-export function mergeBlocks(earlier: Block[], current: Block[], same?: (a: string, b: string) => boolean) {
+// Never drop a current source. A previous automatic read can be replaced
+// only by the same excerpt from its identical successor. Fixed spans (which
+// may be explicit pins) cannot opt in retroactively. Jobs have separate IDs.
+export function mergeBlocks(earlier: Block[], current: Block[], same?: (a: string, b: string) => boolean,
+                            reads?: Map<string, string>) {
+  const snapshots = new Map<string, Set<string>>();
   const seen = new Set<string>();
   // A number can belong to several independent queues. Keep one
   // candidate per operation, and invalidate all queues on ambiguity.
@@ -123,6 +169,15 @@ export function mergeBlocks(earlier: Block[], current: Block[], same?: (a: strin
     if (b.text.includes('\\')) {
       const unescaped = b.text.replace(/\\(?:[trn]|u00(?:09|0d|20))/gi, ' ');
       for (const key of jobKeys(unescaped)) latest.delete(key);
+    }
+    if (b.kind === 'read' && reads) {
+      const id = /^\[tool excerpt ([a-f0-9]+)\./.exec(b.text)?.[1];
+      if (!id) return false;
+      const line = b.text.slice(b.text.indexOf('\n') + 1).replace(/^\[\S+ read error=false exit=(?:\?|0)\] /, '');
+      const lines = snapshots.get(id) ?? new Set<string>();
+      lines.add(line);
+      snapshots.set(id, lines);
+      return snapshots.get(reads.get(id) ?? '')?.has(line) ?? false;
     }
     if (b.kind === 'tool' || b.kind === 'assistant') return false;
     const key = b.kind === 'user' ? b.text.slice(b.text.indexOf('\n') + 1) : b.text;
@@ -173,9 +228,9 @@ function select(blocks: Block[]) {
     const b = blocks[i];
     // Previous routine progress gets one last chance in the existing risk
     // request. A reviewer can pin the exact block, not author a replacement.
-    if (b.kind === 'tool' || (b.kind === 'assistant' && ++recent > 2)) {
+    if (b.kind === 'receipt' || b.kind === 'tool' || (b.kind === 'assistant' && ++recent > 2)) {
       const text = b.text.slice(b.text.indexOf('\n') + 1);
-      if (!liveEvidence(text)) b.optional = 'prior.' + i;
+      if (b.kind === 'receipt' || !liveEvidence(text)) b.optional = 'prior.' + i;
     }
   }
   return blocks;
