@@ -42,7 +42,7 @@ for (const outage of [false, true]) test(`compare like units at both gates, time
   }
 });
 
-for (const fault of ['deadline', 'serial', 'early', 'review', 'gap', 'different cut', 'edited']) {
+for (const fault of ['deadline', 'serial', 'early', 'review', 'gap', 'different cut', 'edited', 'current', 'halfway']) {
   test(`reopen split timeout after unsuccessful extraction: ${fault}`, async t => {
     const { sm, session, requests, ext } = await fixture(t, () => { throw Error('content policy refusal'); });
     sm.appendMessage(user(correction));
@@ -56,6 +56,13 @@ for (const fault of ['deadline', 'serial', 'early', 'review', 'gap', 'different 
       { stage: 'prefix', startMs: 50, ms: 9000, status: 'ok' }];
     if (fault === 'serial') d.steps = [{ stage: 'history', startMs: 50, ms: 9000, status: 'ok' },
       { stage: 'prefix', startMs: 9052, ms: 35999, status: 'failed' }];
+    if (fault === 'current' || fault === 'halfway') {
+      assert.equal(d.modelWaitMs, 90000);
+      if (fault === 'current') {
+        d.ms += 45000;
+        d.steps[0].ms += 45000;
+      }
+    } else delete d.modelWaitMs;
     if (fault === 'gap') d.issues.push({ kind: 'coverage' });
     if (fault === 'different cut') old.prefix = '123';
     if (fault === 'edited') sm.appendContextEdit(sm.getBranch().find(e => e.message?.role === 'user').id, { content: 'Changed.' });
@@ -63,8 +70,9 @@ for (const fault of ['deadline', 'serial', 'early', 'review', 'gap', 'different 
     const prior = requests.length;
     await session._runAutoCompaction('overflow', true);
     if (fault !== 'edited') assert.equal(requests.length, prior);
-    assert.equal(!!latest(sm), fault === 'deadline' || fault === 'serial');
-    if (fault === 'deadline' || fault === 'serial') {
+    const recover = ['deadline', 'serial', 'current'].includes(fault);
+    assert.equal(!!latest(sm), recover);
+    if (recover) {
       const d = latest(sm).details.anchored.diagnostics;
       assert.equal(d.reason, 'conservative');
       assert.equal(d.ordinaryRecovery, 'persisted');

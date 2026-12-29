@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildSessionProjection, estimateTokens, findCutPoint, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import { CompactionError, isTimeout, prepareInput } from './prepare.ts';
 import { fileSection, type Begin, type Generate } from './pipeline.ts';
-import { failureType, Progress, type Attempt } from './attempt.ts';
+import { failureType, modelWaitMs, preparationMs, Progress, publicationMs, type Attempt } from './attempt.ts';
 import { fitsReview, includePreviousPreviews, planLedger, verifyLedger } from './ledger.ts';
 import { notesHint } from './notes.ts';
 import { appendixTitle, inheritedQuotes, recognized, type Anchor, type Checkpoint } from './anchors.ts';
@@ -141,13 +141,17 @@ function optionalFailure(data: unknown) {
 function draftTimeout(data: unknown) {
   const saved = data as { recoverable?: boolean; diagnostics?: ReturnType<Attempt['report']> } | undefined;
   const d = saved?.diagnostics;
-  if (saved?.recoverable !== false || d?.engine !== 'pi-anchored-compaction/v1' ||
-      d.reason !== 'provider timeout' || !(d.ms >= 44_990) || d.extractive || d.issues?.length !== 0 ||
+  // Only older receipts lack a budget. A transport failure halfway
+  // through a new attempt is not proof that its deadline expired.
+  const wait = d?.modelWaitMs === undefined ? 45_000 : d.modelWaitMs;
+  if ((wait !== 45_000 && wait !== modelWaitMs) ||
+      saved?.recoverable !== false || d?.engine !== 'pi-anchored-compaction/v1' ||
+      d.reason !== 'provider timeout' || !(d.ms >= wait - 10) || d.extractive || d.issues?.length !== 0 ||
       !Array.isArray(d.steps) || d.steps.length > 2 ||
       !d.steps.every(s => (s.stage === 'history' || s.stage === 'prefix') && ['ok', 'hit', 'failed'].includes(s.status))) return false;
   const failed = d.steps.filter(s => s.status === 'failed');
   if (failed.length !== 1) return false;
-  if (d.ordinaryRecovery === undefined) return true;
+  if (d.ordinaryRecovery === undefined) return d.modelWaitMs === undefined;
   // A serial prefix spends what is left of the first uncached request's
   // deadline. Do not mistake an early error or a cached draft for a wait.
   const first = d.steps.find(s => !s.cached && s.status !== 'hit');
@@ -155,7 +159,7 @@ function draftTimeout(data: unknown) {
   if (d.ordinaryRecovery !== 'draft' || !first || stop.cached ||
       ![first.startMs, stop.startMs, stop.ms].every(n => Number.isSafeInteger(n) && n >= 0)) return false;
   const end = stop.startMs + stop.ms;
-  return stop.startMs >= first.startMs && end <= d.ms + 1 && end >= Math.min(first.startMs + 45_000, 55_000) - 10;
+  return stop.startMs >= first.startMs && end <= d.ms + 1 && end >= Math.min(first.startMs, preparationMs) + wait - 10;
 }
 
 export function gate(pi: ExtensionAPI, integration: Integration = {}) {
@@ -482,7 +486,7 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       requireSafe(epoch === generation && session === sm.getSessionId() && parent === sm.getLeafId() && !ctx.hasPendingMessages() &&
         isDeepStrictEqual(runtime, surface(pi, ctx)) &&
         key === branchKey(ctx, sm.getBranch()) && p.firstKeptEntryId === cut, 'session, model, tools or queue changed during review');
-      requireSafe(performance.now() - trace.started < 60_000, 'compaction exceeded time budget');
+      requireSafe(performance.now() - trace.started < publicationMs, 'compaction exceeded time budget');
       const cp = { version: 1 as const, session, parent, cut, attempt, inheritedGap, bodyHash: digest(summary), appendixLength: appendix.length,
         ...(result.rollup ? { rollup: result.rollup } : {}),
         ...(result.tailPending?.length ? {

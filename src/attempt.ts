@@ -2,6 +2,9 @@ import type { Usage } from '@earendil-works/pi-ai';
 import type { Audit } from './review.ts';
 
 export const failureType = 'pi.compact.failure.v1';
+export const modelWaitMs = 90_000;
+export const preparationMs = 10_000;
+export const publicationMs = modelWaitMs + preparationMs + 5_000;
 export type Stage = 'history' | 'prefix' | 'verify' | 'repair' | 'recheck';
 type Issue = 'model-gap' | 'identifier' | 'invalid-json' | 'coverage';
 // Never persist a free-form model explanation. These are diagnostic hints,
@@ -68,7 +71,7 @@ export class Attempt {
 
   // Reason is an internal code, never provider text or a model's explanation.
   report(reason: string) {
-    return { engine: 'pi-anchored-compaction/v1', reason, ms: Math.round(performance.now() - this.started),
+    return { engine: 'pi-anchored-compaction/v1', reason, modelWaitMs, ms: Math.round(performance.now() - this.started),
       steps: this.steps, issues: this.issues, knowledge: this.knowledge, extractive: this.extractive,
       ...(this.deferredIssues ? { deferredIssues: this.deferredIssues } : {}),
       ...(this.ordinaryRecovery ? { ordinaryRecovery: this.ordinaryRecovery } : {}),

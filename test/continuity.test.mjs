@@ -33,15 +33,41 @@ test('a work record survives disk reopen but is invalidated with its source', as
 });
 
 test('later model calls share the original deadline', async t => {
-  const attempt = new Attempt();
-  let now = attempt.started;
+  let now = 100;
   t.mock.method(performance, 'now', () => now);
+  const attempt = new Attempt();
   const step = () => boundedModel(attempt, new AbortController().signal, async (_, ms) => ms);
+  assert.equal(await step(), 90000);
+  now += 45000;
   assert.equal(await step(), 45000);
   now += 40000;
   assert.equal(await step(), 5000);
   now += 5000;
   await assert.rejects(step(), /timeout/);
+});
+
+test('slow preparation spends the outer deadline, not another full model budget', async t => {
+  let now = 100;
+  t.mock.method(performance, 'now', () => now);
+  const attempt = new Attempt();
+  now += 12000;
+  const timeout = await boundedModel(attempt, new AbortController().signal, async (_, ms) => ms);
+  assert.equal(timeout, 88000);
+});
+
+for (const elapsed of [89000, 105000]) test('publication after a long review: ' + elapsed, async t => {
+  let now = 100;
+  const { sm, session } = await fixture(t, () => {
+    // Advance the mocked monotonic clock, not the transport timer.
+    now += elapsed;
+    return { unsafe: false, keep: [], defer: [] };
+  });
+  t.mock.method(performance, 'now', () => now);
+  sm.appendMessage(user('Check the queue.'));
+  notes(sm);
+  sm.appendMessage(user('Continue'));
+  if (elapsed === 105000) await assert.rejects(session.compact(), /cancelled/);
+  else assert.equal((await session.compact()).details.anchored.diagnostics.ms, elapsed);
 });
 
 // The SDK drives the real first-overflow decision. Substitute the interrupted
@@ -50,7 +76,7 @@ for (const fault of ['timeout', 'network', 'unsafe', 'cancel']) {
   test(`first overflow: ${fault}`, async t => {
     const { sm, session, requests } = await fixture(t, async () => {
       if (fault === 'timeout') {
-        queueMicrotask(() => t.mock.timers.tick(45000));
+        queueMicrotask(() => t.mock.timers.tick(90000));
         return new Promise(() => {});
       }
       if (fault === 'unsafe') return { unsafe: true, keep: [], defer: [] };

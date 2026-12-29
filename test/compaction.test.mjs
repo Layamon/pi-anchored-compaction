@@ -19,7 +19,7 @@ test('Pi package discovery, exact evidence selection and original boundary', asy
   assert.equal(cut.firstKeptEntryId, tail);
   assert.equal(cuts(sm).length, 1);
   assert.equal(requests.length, 1);
-  assert.ok(requests[0].options.timeoutMs > 0 && requests[0].options.timeoutMs <= 45000);
+  assert.ok(requests[0].options.timeoutMs > 45000 && requests[0].options.timeoutMs <= 90000);
   assert.match(cut.summary, /annotation: glacier/);
   assert.ok(cut.summary.includes(correction));
   assert.match(cut.summary, /queue has no recorded result; outcome unknown/);

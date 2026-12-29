@@ -59,7 +59,7 @@ for (const fault of ['no tools', 'cancel', 'policy', 'changed', 'bad review', 'g
 
 test('first ordinary length overflow resumes once even when the provider never returns', async t => {
   const { session, sm, requests } = await fixture(t, () => {
-    queueMicrotask(() => t.mock.timers.tick(45000));
+    queueMicrotask(() => t.mock.timers.tick(90000));
     return new Promise(() => {});
   });
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -92,6 +92,7 @@ for (const mode of ['eligible', 'different prefix', 'veto', 'aborted', 'not a dr
     ordinary(sm);
     await session._runAutoCompaction('threshold', false);
     const old = sm.getBranch().findLast(e => e.customType === 'pi.compact.failure.v1').data;
+    delete old.diagnostics.modelWaitMs; // Pre-upgrade failure receipt.
     if (mode !== 'veto') old.diagnostics.reason = 'provider timeout';
     old.diagnostics.ms = mode === 'early failure' ? 10 : 45061;
     old.diagnostics.steps[0].ms = mode === 'early failure' ? 5 : 45000;

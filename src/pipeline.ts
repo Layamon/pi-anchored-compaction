@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from '
 import { CompactionError, extensionLabel, isTimeout, modelFailure, serializePrepared } from './prepare.ts';
 import { sensitive, visibleText } from './source.ts';
 import type { Integration } from './integration.ts';
-import { Attempt, failureType, type Stage } from './attempt.ts';
+import { Attempt, failureType, modelWaitMs, preparationMs, type Stage } from './attempt.ts';
 
 type Serializer = Parameters<typeof serializePrepared>[1];
 export type Generate = (input: string, instruction?: string, step?: Stage, window?: number) => Promise<string>;
@@ -59,8 +59,8 @@ export async function boundedModel<T>(attempt: Attempt, parent: AbortSignal,
     request: (signal: AbortSignal, timeoutMs: number) => Promise<T>): Promise<T> {
   parent.throwIfAborted();
   const now = performance.now();
-  attempt.deadline ??= Math.min(now + 45_000, attempt.started + 55_000);
-  const remaining = Math.ceil(attempt.deadline - now);
+  attempt.deadline ??= Math.min(now, attempt.started + preparationMs) + modelWaitMs;
+  const remaining = Math.min(modelWaitMs, Math.ceil(attempt.deadline - now));
   const timeout = new CompactionError('provider timeout');
   if (remaining <= 0) throw timeout;
   const clock = new AbortController();
