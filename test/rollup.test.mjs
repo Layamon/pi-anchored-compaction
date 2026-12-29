@@ -118,6 +118,81 @@ test('recovery includes uncertain older blocks; explicit veto or fabricated refe
   }
 });
 
+for (const mode of ['allow', 'timeout', 'truncated', 'failed', 'ambiguous', 'pinned', 'unavailable', 'changed', 'job']) {
+  test('retire completed test progress only with a retained result and readable source: ' + mode, async t => {
+    const detail = 'PASS test/green.test.js';
+    const conclusion = 'Verified abcdef1234: 2 tests passed. Evidence: reports/green.log';
+    const { session, sm, search, read, requests } = await fixture(t, (ctx, _, n) => {
+      if (n === 1 && mode === 'pinned') {
+        const { previews } = JSON.parse(ctx.messages[0].content);
+        const pin = Object.keys(previews).find(key => previews[key].includes(detail));
+        assert.ok(pin);
+        return { ...accept(), keep: [pin, ...Object.keys(previews).filter(key => previews[key].includes(conclusion))] };
+      }
+      if (n > 1 && mode === 'changed') sm.getEntry(id).message.content = [text('changed during review')];
+      if (n === 1 || mode !== 'allow') throw Error('request timeout');
+      return accept();
+    });
+    scenario(sm);
+    const op = call('report');
+    op.content[0].name = 'bash';
+    sm.appendMessage(op);
+    const line = mode === 'ambiguous' ? 'verified abcdef1234: 2 tests passed, more results pending' : conclusion;
+    const intro = mode === 'job' ? 'job 456 running' : 'test results';
+    const id = sm.appendMessage({ ...result('report', intro + '\n' + detail + '\nPASS test/blue.test.js\n' + line),
+      toolName: 'bash', details: { exit_code: mode === 'failed' ? 1 : 0, truncated: mode === 'truncated' } });
+    sm.appendMessage(user('Check the next sample.'));
+    const first = await session.compact();
+    assert.ok(first.summary.includes(line) && first.summary.includes(detail));
+    if (mode === 'unavailable') sm.getEntry(id).message.content = [text('different output')];
+    advance(sm, 2);
+    if (mode === 'changed') {
+      await assert.rejects(session.compact(), /cancelled/);
+      assert.equal(last(sm).summary, first.summary);
+      return;
+    }
+    const second = await session.compact();
+    assert.ok(second.summary.includes(line));
+    const retire = mode === 'allow' || mode === 'timeout';
+    assert.equal(requests[1].context.messages[0].content.includes(detail), !retire);
+    if (retire) {
+      assert.ok(!second.summary.includes(detail));
+      const [hit] = await search('green.test.js');
+      assert.equal(hit.id, id);
+      assert.ok((await read(hit.ticket)).includes(detail));
+    } else assert.ok(second.summary.includes(detail));
+  });
+}
+
+test('consecutive outages keep versions, evidence, uncertain observations and search, not automatic timing', async t => {
+  const { sm, session, requests, search, read } = await fixture(t, () => { throw Error('provider timeout'); });
+  scenario(sm);
+  const final = '已验证 abcdef1234：2 项测试通过。证据：reports/green.log';
+  const value = JSON.stringify({ output: 'test listing #12\n', truncated: false, exit_code: 0, wall_time_seconds: 7382 });
+  const op = call('timing');
+  op.content[0].name = 'codemode';
+  sm.appendMessage(op);
+  const timing = sm.appendMessage({ ...result('timing', value), toolName: 'codemode' });
+  sm.appendMessage(assistant(text('Another sample was violet.')));
+  for (let n = 1; n <= 8; n++) {
+    const key = 'test-' + n;
+    const op = call(key);
+    op.content[0].name = 'bash';
+    sm.appendMessage(op);
+    sm.appendMessage({ ...result(key, 'PASS test/case-' + n + '.js\nPASS test/other.js\n' + final),
+      toolName: 'bash', details: { exit_code: 0, truncated: false } });
+    advance(sm, n + 1);
+    const { summary } = await session.compact();
+    assert.ok(summary.includes(final) && summary.includes(correction) && summary.includes('Another sample was violet.'));
+    assert.ok(summary.includes('PASS test/case-' + n + '.js'));
+    assert.equal(summary.includes('wall_time_seconds":7382'), n === 1);
+    if (n > 1) assert.ok(!requests.at(-1).context.messages[0].content.includes('PASS test/case-1.js'));
+  }
+  const [hit] = await search('case-1.js');
+  assert.ok((await read(hit.ticket)).includes(final));
+  assert.equal((await search('7382'))[0].id, timing);
+});
+
 test('damaged block boundaries cannot silently change the next checkpoint', async t => {
   const { sm, session, requests } = await fixture(t);
   scenario(sm);

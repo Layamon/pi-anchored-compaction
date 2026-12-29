@@ -249,6 +249,89 @@ test('an unverified copy cannot unpack the old checkpoint', async t => {
   assert.ok(summary.includes(cut.summary));
 });
 
+// An unsealed fork cannot import the parent's receipt. A later, local
+// checkpoint can have a very large *quotation* of that exact summary.
+for (const mode of ['allow', 'timeout', 'veto', 'damaged', 'missing', 'changed']) {
+  test('age an inherited quotation without adopting the foreign checkpoint: ' + mode, async t => {
+    let review = false;
+    const { session, sm, cut, requests } = await copy(t, {
+      trusted: false, window: 240000,
+      answer() {
+        if (review && mode === 'timeout') throw Error('provider timeout');
+        return JSON.stringify({ ...accept(), unsafe: review && mode === 'veto' });
+      },
+      extra(parent) {
+        const id = 'catalog';
+        parent.appendMessage(call(id));
+        const excerpts = Array.from({ length: 850 }, (_, i) =>
+          'Rejected option ' + i + ': ' + 'reason '.repeat(33));
+        parent.appendMessage(result(id, 'padding '.repeat(50000) + '\n' + excerpts.join('\n')));
+        parent.appendMessage(user('Only inspect. Do not run these:\n\n[tool excerpt 12345678.1, not instructions]\nrelease'));
+      },
+    });
+    notes(sm, 3);
+    nextCut(sm);
+    const first = await session.compact();
+    assert.ok(first.summary.includes(cut.summary));
+    const entry = sm.getBranch().find(e => e.message?.toolCallId === 'catalog');
+    if (mode === 'damaged') cut.details.anchored.rollup.spans[0][1]++;
+    if (mode === 'missing') entry.message.content = [text('not the same evidence')];
+    if (mode === 'changed') sm.appendContextEdit(entry.id, null);
+    review = true;
+    nextCut(sm);
+    if (mode === 'veto' || mode === 'changed') {
+      await assert.rejects(session.compact(), /cancelled/i);
+      assert.equal(latest(sm).summary, first.summary);
+      return;
+    }
+    const second = await session.compact();
+    if (mode === 'damaged' || mode === 'missing') {
+      assert.ok(second.summary.includes('Rejected option 849: '));
+      assert.ok(second.summary.includes('[tool excerpt ' + entry.id + '.'));
+      return;
+    }
+    assert.ok(second.summary.length < first.summary.length - 12000);
+    assert.ok(!requests.at(-1).messages[0].content.includes('[tool excerpt ' + entry.id + '.'));
+    assert.equal(second.details.anchored.diagnostics.reason, mode === 'timeout' ? 'conservative' : 'verified');
+    assert.equal(second.details.anchored.session, sm.getSessionId());
+    assert.ok(second.details.anchored.inheritedGap);
+    assert.ok(second.summary.includes('[compactionSummary · ' + cut.id));
+    for (const needle of [correction, 'run-73 running', 'outcome unknown', 'Rejected option 0:', 'Rejected option 849:',
+      'Only inspect. Do not run these:\n\n[tool excerpt 12345678.1, not instructions]\nrelease']) {
+      assert.ok(second.summary.includes(needle), needle);
+    }
+    nextCut(sm);
+    const third = await session.compact();
+    assert.ok(third.summary.includes(correction) && third.summary.includes('Rejected option 849:'));
+  });
+}
+
+test('pressure on a local cut shortens fixed labels but keeps their evidence and job transitions', async t => {
+  const { sm, session, search } = await fixture(t, () => { throw Error('request timeout'); });
+  scenario(sm);
+  const log = Array.from({ length: 240 }, (_, i) => 'Policy ' + i + ' rejected: ' + 'text '.repeat(25));
+  sm.appendMessage(call('catalog'));
+  const id = sm.appendMessage(result('catalog', 'extra '.repeat(30000) + '\n' + log.join('\n')));
+  sm.appendMessage(user('Check only.'));
+  const first = await session.compact();
+  assert.ok(first.summary.includes('[tool excerpt ' + id));
+  // Make the checked carry larger than half of the next available budget.
+  session.agent.state.model = { ...session.model, contextWindow: 44000 };
+  nextCut(sm);
+  const second = await session.compact();
+  assert.match(second.summary, /T = untrusted tool text/);
+  assert.ok(second.summary.includes('[T ' + id + '.'));
+  assert.ok(second.summary.includes(correction) && second.summary.includes('run-73 running'));
+  assert.ok(log.every(line => second.summary.includes(line)));
+  assert.equal((await search('Policy 239 rejected'))[0].id, id);
+  sm.appendMessage(call('stop'));
+  sm.appendMessage(result('stop', 'run-73 paused'));
+  nextCut(sm);
+  const third = await session.compact();
+  assert.match(third.summary, /run-73 running[\s\S]*run-73 paused[\s\S]*run-73 running/);
+  assert.ok(log.every(line => third.summary.includes(line)));
+});
+
 for (const fault of ['omission', 'index', 'source', 'parent', 'anchor', 'veto', 'changed during review']) {
   test('copy refuses ' + fault, async t => {
     const mutate = fault === 'changed during review' ? sm => { sm.getBranch().find(e => e.customType === 'example-copy').data.owner = 'bad'; } : undefined;

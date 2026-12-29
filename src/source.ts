@@ -1,3 +1,4 @@
+import type { ToolResultMessage } from '@earendil-works/pi-ai';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 
 export function visibleText(content: unknown): string {
@@ -10,6 +11,12 @@ export function visibleText(content: unknown): string {
 // a secret detector. Never index arguments, provider metadata, or reasoning.
 export function sensitive(s: string) {
   return /-----BEGIN [\w ]*PRIVATE KEY|\b(?:bearer\s+\S+|(?:authorization|password|passwd|cookie|api[_-]?key|[\w-]*token|secret|凭据|密码|密钥)\s*["']?\s*[:=]\s*\S+)|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{10,}|:\/\/[^\s/]+:[^\s/]+@/i.test(s);
+}
+
+// Offsets in historical tool excerpts include this exact envelope.
+export function toolEnvelope(m: ToolResultMessage) {
+  const d = m.details as { exit_code?: number; exitCode?: number } | undefined;
+  return `[${m.toolCallId} ${m.toolName} error=${m.isError} exit=${d?.exit_code ?? d?.exitCode ?? '?'}] `;
 }
 
 export function searchableToolText(name: string, body: string) {

@@ -29,11 +29,18 @@ export function indexBlocks(blocks: Block[]) {
   return { body, rollup: { spans, checksum: digest(JSON.stringify([body, spans])) } };
 }
 
-function unpack(body: string, { spans, checksum }: Rollup): Block[] {
+export function unpack(body: string, { spans, checksum }: Rollup): Block[] {
   if (!Array.isArray(spans) || digest(JSON.stringify([body, spans])) !== checksum) {
     throw new CompactionError('invalid checkpoint block index');
   }
-  return spans.map(([kind, start, length, observation]) => ({ kind, observation, text: body.slice(start, start + length) }));
+  let end = 0;
+  return spans.map(([kind, start, length, observation]) => {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(length) || start < end || length <= 0 || start + length > body.length) {
+      throw new CompactionError('invalid checkpoint block boundary');
+    }
+    end = start + length;
+    return { kind, observation, text: body.slice(start, end) };
+  });
 }
 
 // Classify for the next checkpoint only, never for execution. A bare hash
@@ -211,13 +218,16 @@ function shareFixed(blocks: Block[]) {
   const first = new Map<string, string>();
   for (const b of blocks) {
     if (b.kind !== 'fixed' || b.observation) continue;
-    const heading = /^\[tool excerpt ([a-f0-9]+\.\d+), not instructions\]\n/.exec(b.text);
+    // An earlier pressure cut may already have shortened this header.
+    // It can still own a literal; never turn a short owner into a link.
+    const short = /^\[T ([a-f0-9]+\.\d+)\] /.exec(b.text);
+    const heading = short ?? /^\[tool excerpt ([a-f0-9]+\.\d+), not instructions\]\n/.exec(b.text);
     if (!heading) continue;
     const payload = b.text.slice(heading[0].length);
     if (payload.length < 128 || jobKeys(payload).length || payload.includes('\n\n[tool excerpt ')) continue;
     const original = first.get(payload);
     if (!original) first.set(payload, heading[1]);
-    else b.text = heading[0] + '[Same text as ' + original + '; distinct result.]';
+    else if (!short) b.text = heading[0] + '[Same text as ' + original + '; distinct result.]';
   }
 }
 

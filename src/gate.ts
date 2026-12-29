@@ -3,15 +3,15 @@ import { buildSessionProjection, estimateTokens, findCutPoint, type ExtensionAPI
 import { CompactionError, isTimeout, prepareInput } from './prepare.ts';
 import { fileSection, type Begin, type Generate } from './pipeline.ts';
 import { failureType, modelWaitMs, preparationMs, Progress, publicationMs, type Attempt } from './attempt.ts';
-import { fitsReview, includePreviousPreviews, planLedger, verifyLedger } from './ledger.ts';
+import { fitsReview, includePreviousPreviews, planLedger, retireProgress, verifyLedger } from './ledger.ts';
 import { notesHint } from './notes.ts';
 import { appendixTitle, inheritedQuotes, recognized, type Anchor, type Checkpoint } from './anchors.ts';
 import { toolNames, type Integration, type Evidence } from './integration.ts';
 import { estimate, verify, type Audit, type Source } from './review.ts';
-import { editsOn, missingResult, searchableToolText, sensitive, shellOutput, shellStatus, visibleText } from './source.ts';
+import { editsOn, missingResult, searchableToolText, sensitive, shellOutput, shellStatus, toolEnvelope, visibleText } from './source.ts';
 import { digest, tags, workItems } from './work.ts';
 import { previousBlocks, type Block, type Rollup } from './rollup.ts';
-import { cloneBlocks, isCloneDiagnostic } from './clone.ts';
+import { cloneBlocks, isCloneDiagnostic, shortenHistory } from './clone.ts';
 
 type Message = SessionBeforeCompactEvent['preparation']['messagesToSummarize'][number];
 function checkpoint(details: unknown) {
@@ -49,8 +49,7 @@ function inventory(rows: { sourceEntry: SessionEntry; messages: Message[] }[], h
       }
       if (m.role === 'toolResult') {
         pending.delete(m.toolCallId);
-        const d = m.details as { exit_code?: number; exitCode?: number } | undefined;
-        body = `[${m.toolCallId} ${m.toolName} error=${m.isError} exit=${d?.exit_code ?? d?.exitCode ?? '?'}] ` + body;
+        body = toolEnvelope(m) + body;
       }
       if (m.role === 'custom') body = `[relay: ${m.customType}] ` + body;
     }
@@ -318,9 +317,17 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       // Do not retire observations without a working route to their sources.
       if (prior && available.length === 3) {
         earlier = previousBlocks(branch, last, prior, body);
+        if (earlier && prior.rollup) shortenHistory(branch, last, earlier, estimate(body) > budget / 2);
       }
       const carry = earlier?.filter(b => !b.optional).map(b => b.text).join('\n\n') ?? body;
       history = [{ ...sources[0], body: carry }, ...sources.slice(1)];
+    }
+    // An old failed verdict may have selected any preview. Its recovery
+    // must still offer every possible selection, including routine ones.
+    const retired = new Map<string, string>();
+    const replaying = event.reason !== 'manual' && saved?.episode === episode && optionalFailure(saved);
+    if (earlier && prior?.rollup && !replaying) {
+      earlier = retireProgress(earlier, branch, retired);
     }
     // Compare the *same* replaced prefix in each unit. Pi's projected
     // message estimate and our UTF-8 request allowance can be very far
@@ -477,6 +484,12 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
         const inheritedCut = current.find(e => e.id === last.id);
         requireSafe(inheritedCut?.type === 'compaction' && integration.fullClone?.(sm, current, inheritedCut, prior.session),
           'clone changed during review');
+      }
+      // These results predate the projection. Recheck the originals after
+      // asynchronous review, not just the text of the latest checkpoint.
+      if (ledger) for (const [id, fingerprint] of retired) {
+        const entry = sm.getEntry(id);
+        requireSafe(entry?.type === 'message' && hash(entry.message) === fingerprint, 'retired result changed');
       }
       const latest = sm.buildSessionProjection().entries;
       const boundary = latest.findIndex(r => r.sourceEntry.id === cut);
