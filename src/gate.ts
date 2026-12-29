@@ -11,7 +11,7 @@ import { estimate, verify, type Audit, type Source } from './review.ts';
 import { editsOn, missingResult, searchableToolText, sensitive, shellOutput, shellStatus, visibleText } from './source.ts';
 import { digest, tags, workItems } from './work.ts';
 import { previousBlocks, type Block, type Rollup } from './rollup.ts';
-import { cloneBlocks, isCloneDiagnostic, registerCloneView } from './clone.ts';
+import { cloneBlocks, isCloneDiagnostic } from './clone.ts';
 
 type Message = SessionBeforeCompactEvent['preparation']['messagesToSummarize'][number];
 function checkpoint(details: unknown) {
@@ -165,7 +165,6 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
   let proposed: Checkpoint | undefined;
   let generation = 0;
   const rejected = new Set<string>();
-  if (integration.fullClone) registerCloneView(pi, integration, rejected);
   const warn = (ctx: ExtensionContext, msg: string) => { if (ctx.hasUI) ctx.ui.notify(msg, 'warning'); };
   function reset(ctx: ExtensionContext) {
     generation++;
@@ -187,7 +186,7 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     if (proposed) progress = undefined;
     proposed = undefined;
   });
-  pi.on('session_compact', (_, ctx) => {
+  function reconcile(ctx: ExtensionContext) {
     // Pi can report the FIRST matching summary. Reconcile the latest real
     // branch entry and effective retained projection, not the callback ID.
     const expected = proposed;
@@ -204,8 +203,11 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       warn(ctx, integration.legacy ? '实际压缩记录与校验结果不符，请核对分支和其他压缩处理器。' :
         'Unexpected checkpoint. Check the branch and disable other compaction providers.');
       if (last) rejected.add(last.id);
+      return false;
     }
-  });
+    return true;
+  }
+  pi.on('session_compact', (_, ctx) => { reconcile(ctx); });
 
   const begin: Begin = async (event, ctx, trace) => {
     const sm = ctx.sessionManager;
@@ -494,5 +496,7 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     };
     return { finish, prepared, trailer };
   };
-  return begin;
+  // A turn_end draft is committed by Pi without a session_compact event.
+  // Validate the actual entry, not the preview (whose IDs are temporary).
+  return { begin, rejected, checkPublication: (ctx: ExtensionContext) => proposed && reconcile(ctx) };
 }

@@ -2,6 +2,7 @@
 // cut a second time yet. All input, clone markers and provider replies are synthetic.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { Type } from 'typebox';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { install } from '../src/index.ts';
 import { digest } from '../src/work.ts';
@@ -10,7 +11,7 @@ import { accept, assistant, call, correction, fixture, notes, result, scenario, 
 const tools = ['anchored_search', 'anchored_read', 'anchored_work'];
 const latest = sm => sm.getBranch().findLast(e => e.type === 'compaction');
 
-async function copy(t, { trusted = true, mutate, large, unavailable, window, reject, reserve, extra, upgrade, answer, seed = scenario } = {}) {
+async function copy(t, { trusted = true, mutate, large, unavailable, window, reject, reserve, extra, upgrade, answer, setup, seed = scenario } = {}) {
   const parent = await fixture(t);
   const { source, changed } = seed(parent.sm);
   if (large) {
@@ -37,9 +38,12 @@ async function copy(t, { trusted = true, mutate, large, unavailable, window, rej
   const settingsManager = SettingsManager.inMemory({ compaction: { keepRecentTokens: 1, modelOverrides }, retry: { enabled: false } });
   const loader = new DefaultResourceLoader({ cwd: root, agentDir: root, settingsManager, noContextFiles: true,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true,
-    extensionFactories: [pi => install(pi, { fullClone: (manager, branch, last, owner) =>
-      trusted && manager.getSessionId() === header.id && last.id === receipt.id &&
-      branch.some(e => e.customType === 'example-copy' && e.data.owner === owner) })] });
+    extensionFactories: [pi => {
+      install(pi, { fullClone: (manager, branch, last, owner) =>
+        trusted && manager.getSessionId() === header.id && last.id === receipt.id &&
+        branch.some(e => e.customType === 'example-copy' && e.data.owner === owner) });
+      setup?.(pi);
+    }] });
   await loader.reload();
   assert.deepEqual(loader.getExtensions().errors, []);
   const requests = [], warnings = [], errors = [], sends = [], editor = [];
@@ -52,7 +56,7 @@ async function copy(t, { trusted = true, mutate, large, unavailable, window, rej
     return assistant(text(JSON.stringify({ ...accept(), unsafe: reject === 'veto' })));
   } });
   const { session } = await createAgentSession({ cwd: root, agentDir: root, resourceLoader: loader,
-    settingsManager, modelRuntime, sessionManager: sm, model, tools: unavailable ? tools.slice(0, 2) : tools });
+    settingsManager, modelRuntime, sessionManager: sm, model, tools: unavailable ? tools.slice(0, 2) : setup ? [...tools, 'report'] : tools });
   t.after(() => session.dispose());
   const uiContext = { notify(msg) { warnings.push(msg); }, getEditorText: () => editor.at(-1) ?? '', setEditorText: s => editor.push(s) };
   await session.bindExtensions({ mode: 'tui', uiContext, onError: e => errors.push(e) });
@@ -290,6 +294,84 @@ for (const mode of ['no space', 'model reserve', 'tools disabled', 'edited', 'ro
     assert.ok(warnings.some(s => s.includes('Cannot safely fit')));
     assert.deepEqual(editor, ['Do not dispatch.']);
     assert.equal(latest(sm).id, cut.id);
+  });
+}
+
+// Except for the native-threshold control, provider usage stays low. The
+// inherited view plus both results still exceeds the clone request budget.
+for (const mode of ['verified', 'timeout', 'native', 'veto', 'cancelled', 'changed', 'disabled', 'tampered', 'invalidated', 'oversized tail']) {
+  test(`clone pressure in a running tool loop: ${mode}`, async t => {
+    const calls = [], sends = [], usage = [], native = [];
+    const budget = 49000 - 16384;
+    const { session, sm, cut, requests, warnings } = await copy(t, {
+      window: 65000, reserve: 65000 - budget, reject: mode,
+      mutate(manager) {
+        if (mode === 'cancelled') session.agent.abort();
+        if (mode === 'changed') manager.getBranch().find(e => e.customType === 'example-copy').data.owner = 'changed';
+      },
+      setup(pi) {
+        pi.registerTool({ name: 'report', label: 'Report', description: 'Read report', parameters: Type.Object({}),
+          async execute(id) {
+            calls.push(id);
+            if (calls.length === 2 && mode === 'invalidated') sm.getBranch().find(e => e.customType === 'example-copy').data.owner = 'changed';
+            const last = 'last receipt ' + '界'.repeat(mode === 'oversized tail' ? 35000 : 16000);
+            return { content: [text(calls.length === 1 ? 'report '.repeat(8500) : last)] };
+          } });
+        pi.on('session_compact', event => { native.push(event.reason); });
+        pi.on('turn_end', (event, ctx) => {
+          if (event.toolResults.length) usage.push(ctx.getContextUsage().tokens);
+          if (mode === 'tampered') {
+            const draft = event.entries.find(e => e.type === 'compaction');
+            if (draft) draft.summary += 'bad replacement';
+          }
+        });
+      },
+    });
+    if (mode === 'disabled') session.settingsManager.setCompactionEnabled(false);
+    const edited = sm.appendMessage(user('ORIGINAL_BEFORE_EDIT'));
+    sm.appendContextEdit(edited, { content: 'Use the revised report.' });
+    sm.appendContextEdit(sm.appendMessage(user('OMIT_THIS_CHILD_REQUEST')), null);
+    session.agent.streamFunction = async (model, context, options) => {
+      if (!options.signal.aborted) sends.push(JSON.stringify(context.messages));
+      const message = assistant(text('Done.'));
+      if (options.signal.aborted) message.stopReason = 'aborted';
+      else if (sends.length <= 2) {
+        message.stopReason = 'toolUse';
+        if (mode === 'native' && sends.length === 2) message.usage = { ...message.usage, input: budget, totalTokens: budget + 2 };
+        message.content = [{ type: 'toolCall', id: 'check-' + sends.length, name: 'report', arguments: {} }];
+      }
+      Object.assign(message, { api: model.api, provider: model.provider, model: model.id, timestamp: Date.now() });
+      return { async *[Symbol.asyncIterator]() { yield { type: 'done', message }; }, result: async () => message };
+    };
+    await session.prompt('Check both reports once.');
+    assert.deepEqual(calls, ['check-1', 'check-2']);
+    assert.equal(usage.length, 2);
+    assert.equal(usage[1] > budget, mode === 'native');
+    assert.deepEqual(native, mode === 'native' ? ['threshold'] : []);
+    const blocked = ['disabled', 'invalidated', 'oversized tail'].includes(mode);
+    assert.equal(requests.length, blocked ? 0 : 1, JSON.stringify(warnings));
+    if (!['verified', 'timeout', 'native'].includes(mode)) {
+      assert.equal(sends.length, 2);
+      if (mode !== 'tampered') assert.equal(latest(sm).id, cut.id);
+      return;
+    }
+    assert.equal(sends.length, 3, JSON.stringify(warnings));
+    const next = latest(sm), cp = next.details.anchored;
+    assert.equal(cp.session, sm.getSessionId());
+    assert.equal(cp.parent, next.parentId);
+    assert.equal(cp.diagnostics.reason, mode === 'timeout' ? 'conservative' : 'verified');
+    assert.equal(next.tokensBefore, usage[1]);
+    assert.ok(sends[2].includes(correction) && sends[2].includes('Check both reports once.'));
+    assert.ok(sends[2].includes('last receipt') && !sends[2].includes('report '.repeat(8500)));
+    assert.match(sends[2], /Use the revised report/);
+    for (const payload of [sends[2], JSON.stringify(requests)]) {
+      assert.doesNotMatch(payload, /PUBLISH_NOW|OMITTED_REQUEST|ORIGINAL_BEFORE_EDIT|OMIT_THIS_CHILD_REQUEST/);
+    }
+    const links = sm.getBranch().filter(e => e.customType === 'pi.work.v1').flatMap(e => e.data.links);
+    assert.ok(links.some(l => sm.getEntry(l.id)?.message?.content?.[0]?.id === 'check-2'));
+    assert.ok(!warnings.some(w => w.includes('Cannot safely fit') || w.includes('Unexpected checkpoint')));
+    nextCut(sm);
+    assert.ok((await session.compact()).summary.includes(correction));
   });
 }
 

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
+import type { CustomEntryDraft, ExtensionAPI, ExtensionContext, SessionEntry, TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { report } from './history.ts';
 import { editsOn, searchableToolText, sensitive, visibleText } from './source.ts';
@@ -66,7 +66,7 @@ export function registerWork(pi: ExtensionAPI, legacy = false) {
   pi.on('input', (event, ctx) => {
     interactive = ctx.mode === 'tui' && event.source === 'interactive' ? digest(event.text.trim()) : undefined;
   });
-  pi.on('turn_end', (event, ctx) => {
+  function collect(event: TurnEndEvent, ctx: ExtensionContext): CustomEntryDraft | undefined {
     const sm = ctx.sessionManager;
     const links: Link[] = [];
     const sources: SessionEntry[] = [];
@@ -99,8 +99,8 @@ export function registerWork(pi: ExtensionAPI, legacy = false) {
     }
     if (!links.length) return;
     const data: Delta = { session: sm.getSessionId(), links };
-    return { entries: [...event.entries, { type: 'custom', customType: work, data }] };
-  });
+    return { type: 'custom', customType: work, data };
+  }
   pi.registerTool({
     name: toolNames(legacy).work, label: 'Session work',
     description: 'Find current-branch work notes by text, source ID or tag (pending, job, correction, hypothesis, evidence, failure, boundary). Newest first; historical candidates only. Check later corrections and live job status before action.',
@@ -123,4 +123,5 @@ export function registerWork(pi: ExtensionAPI, legacy = false) {
         checkCorrections: corrections.slice(0, 4).map(c => ({ id: c.id, excerpt: c.body.slice(0, 320) })) });
     },
   });
+  return collect;
 }

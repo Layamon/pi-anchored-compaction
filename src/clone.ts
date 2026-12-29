@@ -2,10 +2,11 @@
 // follow paths in session headers or treat a copied decision as permission.
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
-import { buildSessionProjection, DEFAULT_COMPACTION_SETTINGS, estimateTokens, getPackageDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
+import { buildSessionProjection, DEFAULT_COMPACTION_SETTINGS, estimateTokens, findCutPoint, getPackageDir, shouldCompact,
+  type CompactionEntryDraft, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry, type TurnEndEvent } from '@earendil-works/pi-coding-agent';
 import { recognized, type Checkpoint } from './anchors.ts';
 import { toolNames, type Integration } from './integration.ts';
-import { fileSection } from './pipeline.ts';
+import { fileSection, type pipeline } from './pipeline.ts';
 import { CompactionError } from './prepare.ts';
 import { estimate, type Audit } from './review.ts';
 import { jobKeys, previousBlocks, type Block, type Rollup } from './rollup.ts';
@@ -187,51 +188,89 @@ export function cloneBlocks(branch: SessionEntry[], last: Cut, prior: Receipt, p
   return { blocks, cleaned, suffix: last.summary.slice(end), trailerLength: trailer.length };
 }
 
-type Message = ReturnType<ExtensionContext['sessionManager']['buildSessionProjection']>['messages'][number];
+type Preparation = SessionBeforeCompactEvent['preparation'];
+type Message = Preparation['messagesToSummarize'][number];
+
+function messageCost(m: Message) {
+  let text: string;
+  if (m.role === 'system') text = JSON.stringify(m);
+  else if (m.role === 'assistant') text = m.content.map(c => c.type === 'toolCall' ? c.name + JSON.stringify(c.arguments) :
+    c.type === 'thinking' ? c.thinking : c.text).join('');
+  else if (m.role === 'bashExecution') text = m.excludeFromContext ? '' : m.command + m.output;
+  else text = 'summary' in m ? m.summary : visibleText(m.content);
+  return Math.max(estimateTokens(m), estimate(text));
+}
+
+// Pi exports findCutPoint, not prepareCompaction. Feed it only the effective
+// messages after the inherited checkpoint, retaining their real source IDs.
+// In particular an omitted original must not influence the split or the draft.
+function prepareCloneCut(branch: SessionEntry[], settings: Preparation['settings'], tokensBefore: number, capacity: number): Preparation | undefined {
+  const [first, ...rows] = buildSessionProjection(branch).entries;
+  if (first?.sourceEntry.type !== 'compaction') return;
+  const entries = rows.flatMap(({ sourceEntry: { id, parentId, timestamp }, messages }) =>
+    messages.map(message => ({ type: 'message' as const, id, parentId, timestamp, message })));
+  const { firstKeptEntryIndex: at, isSplitTurn, turnStartIndex } = findCutPoint(entries, 0, entries.length, settings.keepRecentTokens);
+  // If the intact tail alone cannot fit, no reviewed summary can fix this.
+  const visible = (m: Message) => m.role !== 'system';
+  const retained = entries.slice(at).reduce((n, { message }) => n + (visible(message) ? messageCost(message) : 0), 0);
+  if (retained >= capacity) return;
+  const prefix = entries.slice(0, at).map(e => e.message);
+  const split = isSplitTurn ? turnStartIndex : at;
+  const messagesToSummarize = prefix.slice(0, split).filter(visible);
+  const turnPrefixMessages = prefix.slice(split).filter(visible);
+  if (!messagesToSummarize.length && !turnPrefixMessages.length) return;
+  // prepareInput recovers the checked trailer and records successful calls
+  // from the projected results, not paths from unexecuted tool arguments.
+  return { firstKeptEntryId: entries[at].id, messagesToSummarize, turnPrefixMessages, isSplitTurn,
+    tokensBefore, previousSummary: first.sourceEntry.summary, settings,
+    fileOps: { read: new Set(), written: new Set(), edited: new Set() } };
+}
 
 // Pi may have no new material to cut, and no usage measurement, immediately
 // after a clone. Project the verified copy for this request only. The host
 // retains the original checkpoint and its ID until an actual cut succeeds.
-export function registerCloneView(pi: ExtensionAPI, integration: Integration, rejected: Set<string>) {
+export function registerCloneView(pi: ExtensionAPI, integration: Integration, rejected: Set<string>,
+    run: ReturnType<typeof pipeline>, checkPublication: (ctx: ExtensionContext) => boolean | undefined) {
   const names = Object.values(toolNames(integration.legacy));
   function inspect(ctx: ExtensionContext, messages?: Message[], extra = 0) {
     const sm = ctx.sessionManager;
     if (!sm.getHeader()?.parentSession) return;
+    const published = checkPublication(ctx);
+    check(published !== false);
     const branch = sm.getBranch();
     const cut = branch.findLast(e => e.type === 'compaction');
+    if (cut) check(!rejected.has(cut.id));
     const details = cut?.details as { anchored?: Receipt; checkpoint?: Receipt } | undefined;
     const prior = details?.anchored ?? details?.checkpoint;
-    if (prior?.session === sm.getSessionId()) return;
-    const full = integration.fullClone!(sm, branch, cut, prior?.session);
+    // Recheck the first request after a boundary draft against the actual
+    // system messages and retained tail, even though the child now owns it.
+    if (!published && prior?.session === sm.getSessionId()) return;
+    const full = !published && integration.fullClone!(sm, branch, cut, prior?.session);
     if (!full && !prior) return;
     const context = messages ?? sm.buildSessionProjection().messages.filter(m => !isCloneDiagnostic(m));
     const item = context.find(m => m.role === 'compactionSummary');
-    if (cut) check(!rejected.has(cut.id) && item?.summary === cut.summary);
+    if (cut) check(item?.summary === cut.summary);
     const active = pi.getActiveTools();
     const tools = pi.getAllTools().filter(t => active.includes(t.name)).map(t => [t.name, t.description, t.parameters]);
     const system = estimate(JSON.stringify([ctx.getSystemPrompt(), tools]));
     let earlierSystem = 0, tail = 0;
     for (const m of context) {
       if (m === item) continue;
-      if (m.role === 'system') earlierSystem += Math.max(estimateTokens(m), estimate(JSON.stringify(m)));
-      else {
-        let text: string;
-        if (m.role === 'assistant') text = m.content.map(c => c.type === 'toolCall' ? c.name + JSON.stringify(c.arguments) :
-          c.type === 'thinking' ? c.thinking : c.text).join('');
-        else if (m.role === 'bashExecution') text = m.excludeFromContext ? '' : m.command + m.output;
-        else text = 'summary' in m ? m.summary : visibleText(m.content);
-        tail += Math.max(estimateTokens(m), estimate(text));
-      }
+      if (m.role === 'system') earlierSystem += messageCost(m);
+      else tail += messageCost(m);
     }
     const model = ctx.model;
     check(model);
     const config = pi.getSettings().compaction;
-    const limit = config?.modelOverrides?.[model.provider + '/' + model.id]?.reserveTokens ??
-      config?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens;
-    const window = ctx.getContextUsage?.()?.contextWindow ?? model.contextWindow;
-    const room = window - limit - extra - tail - Math.max(earlierSystem, system);
-    check(Number.isSafeInteger(limit) && limit >= 0 && room > 0);
-    if (!item || !cut) return;
+    const override = config?.modelOverrides?.[model.provider + '/' + model.id];
+    const reserveTokens = override?.reserveTokens ?? config?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens;
+    const usage = ctx.getContextUsage?.();
+    const window = usage?.contextWindow ?? model.contextWindow;
+    const budget = window - reserveTokens;
+    const capacity = budget - extra - Math.max(earlierSystem, system);
+    const room = capacity - tail;
+    check(Number.isSafeInteger(reserveTokens) && reserveTokens >= 0 && Number.isSafeInteger(room));
+    if (!item || !cut) { check(room > 0); return; }
     const proof = full && prior ? checkedPrefix(branch, cut, prior) : undefined;
     if (estimate(item.summary) < room && !proof?.diagnostics.size) return;
     check(proof && prior?.rollup);
@@ -241,9 +280,18 @@ export function registerCloneView(pi: ExtensionAPI, integration: Integration, re
       check(names.every(name => active.includes(name)));
       summary = blocks.map(b => b.text).join('\n\n') + suffix;
     }
-    if (summary === item.summary && estimate(summary) < room) return;
-    check(estimate(summary) < room && summary.length < item.summary.length && !sensitive(summary));
-    return context.map(m => m === item ? { ...item, summary } : m);
+    if (estimate(summary) >= room) {
+      // Only a verified, otherwise usable view can request an early cut.
+      // A failed seal, audit or tool check must still block without model I/O.
+      check(!sensitive(summary));
+      const keepRecentTokens = override?.keepRecentTokens ?? config?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
+      check(Number.isSafeInteger(keepRecentTokens) && keepRecentTokens >= 0);
+      const settings = { enabled: config?.enabled !== false, reserveTokens, keepRecentTokens };
+      return { pressure: { settings, usage, capacity, tokensBefore: budget - room + estimate(summary) } };
+    }
+    if (summary === item.summary) return;
+    check(summary.length < item.summary.length && !sensitive(summary));
+    return { messages: context.map(m => m === item ? { ...item, summary } : m) };
   }
   function warn(ctx: ExtensionContext) {
     const content = integration.legacy ? legacyNotice : notice;
@@ -261,10 +309,37 @@ export function registerCloneView(pi: ExtensionAPI, integration: Integration, re
       }
     }
   }
+  // ctx.compact() aborts a running turn. Instead let Pi commit a checked
+  // draft before its natural next request; never replay the tool batch or
+  // enqueue a continuation. Leave Pi's own threshold path alone.
+  async function cloneCut(event: TurnEndEvent, ctx: ExtensionContext): Promise<CompactionEntryDraft | undefined> {
+    const signal = ctx.signal;
+    if (!ctx.sessionManager.getHeader()?.parentSession || event.outcome !== 'completed' ||
+        !event.toolResults.length || !event.context.canContinue || event.entries.length ||
+        !signal || signal.aborted || ctx.hasPendingMessages()) return;
+    try {
+      const pressure = inspect(ctx)?.pressure;
+      if (!pressure) return;
+      const { settings, usage, tokensBefore, capacity } = pressure;
+      if (!settings.enabled || !usage?.tokens || shouldCompact(usage.tokens, usage.contextWindow, settings)) return;
+      const branchEntries = ctx.sessionManager.getBranch();
+      const preparation = prepareCloneCut(branchEntries, settings, tokensBefore, capacity);
+      if (!preparation) return;
+      const result = await run({ type: 'session_before_compact', reason: 'threshold', willRetry: false,
+        preparation, branchEntries, signal }, ctx);
+      if (result.compaction && !signal.aborted && !ctx.hasPendingMessages()) {
+        // Pi computes the persisted tokensBefore from its own projection,
+        // not the conservative request estimate used to trigger this cut.
+        const { summary, firstKeptEntryId, details, usage } = result.compaction;
+        return { type: 'compaction', summary, firstKeptEntryId, details, usage };
+      }
+    } catch { /* The final request guard still rejects an invalid or oversized copy. */ }
+  }
   pi.on('input', (event, ctx) => {
     if (!ctx.sessionManager.getHeader()?.parentSession || !ctx.isIdle()) return;
     try {
-      inspect(ctx, undefined, estimate(event.text) + 1200 * (event.images?.length ?? 0));
+      const view = inspect(ctx, undefined, estimate(event.text) + 1200 * (event.images?.length ?? 0));
+      check(!view?.pressure);
     } catch {
       try {
         warn(ctx);
@@ -278,8 +353,9 @@ export function registerCloneView(pi: ExtensionAPI, integration: Integration, re
   pi.on('context_with_system', (event, ctx) => {
     try {
       const visible = event.messages.filter(m => !isCloneDiagnostic(m));
-      const messages = inspect(ctx, visible);
-      if (messages) return { messages };
+      const view = inspect(ctx, visible);
+      check(!view?.pressure);
+      if (view?.messages) return { messages: view.messages };
       if (visible.length !== event.messages.length) return { messages: visible };
     } catch {
       ctx.abort();
@@ -289,4 +365,5 @@ export function registerCloneView(pi: ExtensionAPI, integration: Integration, re
       return { messages: event.messages.slice(0, event.messages[0]?.role === 'system' ? 1 : 0) };
     }
   });
+  return cloneCut;
 }

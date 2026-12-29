@@ -49,7 +49,9 @@ A previous extractive checkpoint used to become a quote inside the next one. On 
 
 A trusted host that copies the entire active branch can provide `fullClone` to [`install`](src/integration.ts). It must validate the exact copied prefix, parent and child IDs, and each hop back to the checkpoint owner. A parent filename or a partial export isn't sufficient. Anchored never opens the parent file. An inherited decision is context, not authorization.
 
-An eligible copy can reuse the parent's checked block index. Before a request, the extension estimates room for the prompt, tools, messages and response reserve. If necessary, it prepares a temporary view with shorter source labels and references to identical text. The saved history stays intact. If the view still won't fit, check the warning and the original branch before retrying. The first successful compaction writes a checkpoint owned by the child. This does not enable cross-session lookup or turn arbitrary forks into verified copies.
+An eligible copy can reuse the parent's checked block index. Before a request, the extension estimates room for the prompt, tools, messages and response reserve. If necessary, it prepares a temporary view with shorter source labels and references to identical text. The saved history stays intact. A first prompt that still won't fit is blocked without a model call.
+
+During a tool loop, the temporary view can run out of space before Pi's usage counter reaches its threshold. With automatic compaction enabled, Anchored can then submit a checked checkpoint at the end of the tool batch. Pi keeps the latest calls and results together and continues without replaying the tools. The child owns the new checkpoint. If the copy cannot be verified or no safe cut fits, sending still stops. Check the original branch and the tool results before using `/compact` and continuing.
 
 ## What gets kept
 
