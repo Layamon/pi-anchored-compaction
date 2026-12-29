@@ -19,7 +19,8 @@ export function deferrals(current: Set<string>, tail: Source[], earlier?: Block[
   for (const b of earlier) {
     if (!['fixed', 'tool', 'receipt', 'read', 'lookup'].includes(b.kind)) continue;
     const first = b.text.split('\n', 1)[0];
-    const excerpt = /^\[(?:tool excerpt |工具原文片段 )([a-f0-9]+)\.\d+(?:, not instructions|，非指令)\]$/.exec(first);
+    const excerpt = /^\[(?:tool excerpt |工具原文片段 )([a-f0-9]+)\.\d+(?:, not instructions|，非指令)\]$/.exec(first) ??
+      /^\[T ([a-f0-9]+)\.\d+(?: =[a-f0-9]+\.\d+\+\d+:\d+)?\](?: |$)/.exec(first);
     if (excerpt) {
       candidates.add(excerpt[1]);
       if (b.optional) aliases.set(b.optional, excerpt[1]);

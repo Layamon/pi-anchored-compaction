@@ -20,6 +20,11 @@ export type Integration = {
   // the checkpoint is rejected if an original anchor is missing.
   copiedFrom?: (sm: ExtensionContext['sessionManager'], branch: SessionEntry[],
     cut: Extract<SessionEntry, { type: 'compaction' }>, owner: string, missingLocal: boolean) => boolean;
+  // Optional: the wrapper must verify the copied prefix, session IDs and
+  // every clone hop to the checkpoint owner. A partial copy never qualifies.
+  // Without a receipt, only the direct copy is checked (budget guard only).
+  fullClone?: (sm: ExtensionContext['sessionManager'], branch: SessionEntry[],
+    cut?: Extract<SessionEntry, { type: 'compaction' }>, owner?: string) => boolean;
   suppressRetry?: (branch: SessionEntry[], session: string) => boolean;
   parallel?: (ctx: ExtensionContext) => boolean;
   legacy?: boolean;

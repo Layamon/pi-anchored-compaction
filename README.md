@@ -43,7 +43,13 @@ A previous extractive checkpoint used to become a quote inside the next one. On 
 - A timeout does not pin an entire log. The checkpoint can carry up to 4,096 UTF-16 units of older, routine tool previews and a rolling list of 32 automatic lookup IDs. These limits do not apply to user requirements, explicit reviewer selections or unresolved operations. A plain archive pointer is a clue, not proof that a task was completed. Use `anchored_search` with `listResults: true` to find earlier results, even without a keyword.
 - On main, routine timing information from successful, untruncated Codemode command results can retire. An exit failure, job update or explicit selection is not a routine timing. For a repeated `read`, Anchored compares the request and the returned contents and details on this branch. It can use a newer identical excerpt instead of carrying both. Older fixed excerpts stay fixed: the original receipt cannot prove they were not selected explicitly.
 - [Two 100-cut tests](test/lifecycle.test.mjs) alternate reads of unchanged files and poll a running job while command timings change. One test accepts every risk check and the other times out every time. They check that the summary size levels off, constraints remain visible and the first log is still searchable. These are scripted SDK tests, not live latency measurements.
-- Older extractive checkpoints can be upgraded when their audit and source boundaries match. Unrecognized or foreign history is not parsed as trusted structure. Independent open items, distinct constraints and unverified results can still grow. This is not a fixed-size or lossless memory.
+- Older extractive checkpoints can be upgraded when their audit and source boundaries match. By default, a checkpoint from another session is opaque. Independent open items, distinct constraints and unverified results can still grow. This is not a fixed-size or lossless memory.
+
+### Full branch copies (optional integration on main)
+
+A trusted host that copies the entire active branch can provide `fullClone` to [`install`](src/integration.ts). It must validate the exact copied prefix, parent and child IDs, and each hop back to the checkpoint owner. A parent filename or a partial export isn't sufficient. Anchored never opens the parent file. An inherited decision is context, not authorization.
+
+An eligible copy can reuse the parent's checked block index. Before a request, the extension estimates room for the prompt, tools, messages and response reserve. If necessary, it prepares a temporary view with shorter source labels and references to identical text. The saved history stays intact. If the view still won't fit, check the warning and the original branch before retrying. The first successful compaction writes a checkpoint owned by the child. This does not enable cross-session lookup or turn arbitrary forks into verified copies.
 
 ## What gets kept
 

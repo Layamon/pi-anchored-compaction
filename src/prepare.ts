@@ -91,7 +91,7 @@ function reduceResult(call: Call, result: ToolResultMessage, old: boolean, budge
   return { ...result, content: [{ type: "text", text: protect ? labeled : excerpt(labeled) }] };
 }
 
-export function prepareInput(p: Preparation, cwd: string, legacy = false): Preparation {
+export function prepareInput(p: Preparation, cwd: string, legacy = false, indexedTrailerLength?: number): Preparation {
   const files = new Map<string, { path: string; modified: boolean; recent: boolean }>();
   function track(path: unknown, modified: boolean, recent: boolean) {
     if (typeof path !== "string" || !path || /[\r\n<>]/.test(path)) return;
@@ -106,7 +106,10 @@ export function prepareInput(p: Preparation, cwd: string, legacy = false): Prepa
   // Native prefix-only splits can leave the previous trailer *before* a turn
   // separator. Consume those too, not arbitrary tags quoted in conversation.
   const trailer = /\n\n<(read|modified)-files>\n([^<>]+)\n<\/\1-files>(?=\s*$|\n\n(?:<(?:read|modified)-files>|\-\-\-\n\n\*\*Turn Context \(split turn))/g;
-  const previousSummary = p.previousSummary?.replace(trailer, (_, kind: string, paths: string) => {
+  const previousSummary = p.previousSummary?.replace(trailer, (tag, kind: string, paths: string, at: number, input: string) => {
+    // For an indexed checkpoint the renderer owns only its checked suffix.
+    // A matching tag in the preceding user or tool text is a literal.
+    if (indexedTrailerLength !== undefined && at < input.length - indexedTrailerLength) return tag;
     for (const path of paths.split("\n")) track(path, kind === "modified", false);
     return "";
   });

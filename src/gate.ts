@@ -11,10 +11,12 @@ import { estimate, verify, type Audit, type Source } from './review.ts';
 import { editsOn, missingResult, searchableToolText, sensitive, shellOutput, shellStatus, visibleText } from './source.ts';
 import { digest, tags, workItems } from './work.ts';
 import { previousBlocks, type Block, type Rollup } from './rollup.ts';
+import { cloneBlocks, isCloneDiagnostic, registerCloneView } from './clone.ts';
 
 type Message = SessionBeforeCompactEvent['preparation']['messagesToSummarize'][number];
 function checkpoint(details: unknown) {
-  const record = details as { anchored?: Checkpoint; checkpoint?: Checkpoint } | undefined;
+  type Receipt = Checkpoint & { rollup?: Rollup; audit?: Audit[] };
+  const record = details as { anchored?: Receipt; checkpoint?: Receipt } | undefined;
   return record?.anchored ?? record?.checkpoint;
 }
 const hash = (data: unknown) => digest(JSON.stringify(data));
@@ -31,7 +33,7 @@ function inventory(rows: { sourceEntry: SessionEntry; messages: Message[] }[], h
   const pending = new Map<string, { source: Source; name: string }>();
   let group = '';
   for (const { sourceEntry: { id }, messages } of rows) for (const m of messages) {
-    if (m.role === 'system' || ('excludeFromContext' in m && m.excludeFromContext)) continue;
+    if (m.role === 'system' || isCloneDiagnostic(m) || ('excludeFromContext' in m && m.excludeFromContext)) continue;
     if (m.role !== 'toolResult') group = id;
     let body: string;
     if (m.role === 'compactionSummary' || m.role === 'branchSummary') body = m.summary;
@@ -163,6 +165,7 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
   let proposed: Checkpoint | undefined;
   let generation = 0;
   const rejected = new Set<string>();
+  if (integration.fullClone) registerCloneView(pi, integration, rejected);
   const warn = (ctx: ExtensionContext, msg: string) => { if (ctx.hasUI) ctx.ui.notify(msg, 'warning'); };
   function reset(ctx: ExtensionContext) {
     generation++;
@@ -237,8 +240,10 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       if (prior) requireSafe(prior.version === 1 && prior.bodyHash === digest(last.summary) && prior.cut === last.firstKeptEntryId,
         'previous checkpoint is inconsistent');
     }
-    // Only unwrap a complete, verified checkpoint from this session. Never
-    // guess from a heading in user text, a foreign fork or an old native cut.
+    // Foreign receipts need a separate, positive proof from the host. A
+    // detached quotation (copiedFrom) is not a full copy of the branch.
+    const cloned = last?.type === 'compaction' && prior && prior.session !== session &&
+      integration.fullClone?.(sm, branch, last, prior.session);
     if (last?.type === 'compaction' && last.fromHook && prior?.session === session &&
         Number.isSafeInteger(prior.appendixLength) && prior.appendixLength > 0 && prior.appendixLength < last.summary.length &&
         recognized(last.summary.slice(-prior.appendixLength))) {
@@ -281,10 +286,28 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
     // Keep the original sources for identity and publication checks.
     const available = Object.values(names).filter(k => runtime.active.includes(k));
     let earlier: Block[] | undefined;
-    let history = sources;
-    if (trace.previous && last?.type === 'compaction' && sources[0]?.id === last.id) {
+    let indexedTrailerLength: number | undefined;
+    let history = sources, reviewSources = sources;
+    if (cloned && prior?.rollup && last?.type === 'compaction' && sources[0]?.id === last.id) {
+      const parts = cloneBlocks(branch, last, prior);
+      indexedTrailerLength = parts.trailerLength;
+      // The checked trailer must end the input to prepareInput. Pi does
+      // not carry file operations from extension-generated cuts for us.
+      trace.previous = parts.cleaned.slice(0, -prior.appendixLength);
+      if (parts.cleaned !== last.summary) {
+        history = reviewSources = [{ ...sources[0], body: parts.cleaned, cues: tags(parts.cleaned) }, ...sources.slice(1)];
+      }
+      if (available.length === 3) {
+        earlier = parts.blocks;
+        history = [{ ...sources[0], body: earlier.filter(b => !b.optional).map(b => b.text).join('\n\n') }, ...sources.slice(1)];
+      }
+    } else if (trace.previous && last?.type === 'compaction' && sources[0]?.id === last.id) {
       const files = last.details as { readFiles?: string[]; modifiedFiles?: string[] };
       const trailer = fileSection('read-files', files.readFiles ?? []) + fileSection('modified-files', files.modifiedFiles ?? []);
+      if (prior?.rollup) {
+        requireSafe(trace.previous.endsWith(trailer), 'invalid indexed file trailer');
+        indexedTrailerLength = trailer.length;
+      }
       const body = trailer && trace.previous.endsWith(trailer) ? trace.previous.slice(0, -trailer.length) : trace.previous;
       // Do not retire observations without a working route to their sources.
       if (prior && available.length === 3) {
@@ -305,7 +328,7 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       const candidate = planLedger(history, tail, knowledge, budget, prefixTokens, integration.legacy, earlier, branch, recoveryOnly, ctx.cwd);
       // Never put a reference to the still-editable tail into summary text.
       // Carry it only while the exact observation remains on this branch.
-      if (candidate && prior?.session === session && prior.deferredTail?.length) {
+      if (candidate && (prior?.session === session || cloned) && prior?.deferredTail?.length) {
         const pending = new Map(prior.deferredTail.map(item => [item.id, item.hash]));
         for (const s of [...history, ...tail]) {
           if (candidate.allowed.ids.has(s.id) && pending.get(s.id) === hash(s)) candidate.pending.add(s.id);
@@ -339,12 +362,12 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       return true;
     }
     const eligible = (m: Message) =>
-      !('excludeFromContext' in m && m.excludeFromContext);
+      !isCloneDiagnostic(m) && !('excludeFromContext' in m && m.excludeFromContext);
     const prepared = prepareInput({ ...event.preparation,
       previousSummary: trace.previous ?? event.preparation.previousSummary,
       messagesToSummarize: event.preparation.messagesToSummarize.filter(eligible),
       turnPrefixMessages: event.preparation.turnPrefixMessages.filter(eligible),
-    }, ctx.cwd, trace.legacy);
+    }, ctx.cwd, trace.legacy, indexedTrailerLength);
     const trailer = fileSection('read-files', [...prepared.fileOps.read]) + fileSection('modified-files', [...prepared.fileOps.edited]);
     if (ledger && !fitsReview(ledger, trailer + appendix, tail, knowledge, budget, event.customInstructions)) {
       ledger = undefined;
@@ -419,7 +442,7 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
       let result: { summary: string; audit: Audit[]; rollup?: Rollup; tailPending?: Source[] };
       try {
         if (trace.ordinaryRecovery === 'draft') throw new CompactionError('provider timeout');
-        result = ledger ? await extract() : await verify(draft, appendix, sources, tail, knowledge, budget, generate, check, trace);
+        result = ledger ? await extract() : await verify(draft, appendix, reviewSources, tail, knowledge, budget, generate, check, trace);
       } catch (error) {
         if (trace.recovery || event.signal.aborted || available.length !== 3 || trace.issues.length) throw error;
         if (ledger) {
@@ -442,6 +465,12 @@ export function gate(pi: ExtensionAPI, integration: Integration = {}) {
         trace.knowledge!.ms = Math.round(checks.ms);
         trace.knowledge!.timedOut = checks.timedOut;
         requireSafe(isDeepStrictEqual(current, knowledge), 'reviewed evidence changed');
+      }
+      if (cloned && prior) {
+        const current = sm.getBranch();
+        const inheritedCut = current.find(e => e.id === last.id);
+        requireSafe(inheritedCut?.type === 'compaction' && integration.fullClone?.(sm, current, inheritedCut, prior.session),
+          'clone changed during review');
       }
       const latest = sm.buildSessionProjection().entries;
       const boundary = latest.findIndex(r => r.sourceEntry.id === cut);
